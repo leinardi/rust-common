@@ -28,7 +28,7 @@ serde_core = { version = "1.0.229", default-features = false, features = ["std"]
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 # Not used directly: a dependency only to hold serde-saphyr's parser at 2.0.0 (above), which
 # serde-saphyr's own `^2.0` requirement would let a `cargo update` move to 2.1.
-granit-parser = { version = "=2.0.0", default-features = false }
+granit-parser = { version = "=2.2.0", default-features = false }
 thiserror = "2.0.21"
 
 [package.metadata.cargo-machete]
