@@ -75,7 +75,7 @@ hyper = { version = "1.12.0", default-features = false, features = ["client", "h
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 # The refusal's message read without building the rest of an engine's JSON.
 serde = { version = "1.0.229", default-features = false, features = ["std"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
 # TCP keepalive on the streaming calls' connection (tcp feature).
 # TLS on the streaming calls, trusting what bollard's ssl path trusts (system roots plus ca.pem; on
