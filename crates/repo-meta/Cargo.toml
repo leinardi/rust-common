@@ -21,7 +21,7 @@ regex = "1.13.1"
 # The workflows, composite actions and the pre-commit configuration, read into serde_json's
 # Value as bitgauge reads them. Only the deserializer.
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 # The scratch repositories.
 tempfile = "3.27.0"
 # git isolation for the scratch repositories (gitenv), with the default features, which enable
