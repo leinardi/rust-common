@@ -527,6 +527,12 @@ fn an_alternative_in_a_condition_is_grouped() {
         strings(&gated.problems(&document(&grouped))),
         Vec::<String>::new()
     );
+    let report = "if: steps.changes.outputs.code == 'false'";
+    let guarded = format!("if: ({guard}) && steps.changes.outputs.code == 'false'");
+    assert_eq!(
+        strings(&gated.problems(&document(&altered(&grouped, report, &guarded)))),
+        Vec::<String>::new()
+    );
     let loose = grouped.replace(&format!("({guard})"), guard);
     assert!(!gated.problems(&document(&loose)).is_empty());
 }
@@ -792,7 +798,11 @@ fn each_shared_rust_cache_has_one_writer_and_no_ignored_key() {
     for (save, found) in [
         ("matrix.arch == 'amd64'", 0),
         ("strategy.job-index == 0", 0),
+        ("matrix.primary == true", 0),
         ("matrix.arch != ''", 1),
+        ("matrix.arch == matrix.arch", 1),
+        ("!(matrix.arch == 'amd64')", 1),
+        ("! (matrix.arch == 'amd64')", 1),
         ("matrix.arch == 'amd64' || matrix.arch == 'arm64'", 1),
     ] {
         let legs = altered(
@@ -847,7 +857,30 @@ const PYTHON: &str = "jobs:
 #[test]
 fn ci_and_the_warm_up_name_one_exact_python() {
     let keyless = "ci: hooks restores the pre-commit cache by a key without the Python version it \
-                   set up, so it never finds the warm-up's entry";
+                   set up before, so it never finds the warm-up's entry";
+    let setup = "      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: \"3.15.3\"
+";
+    let restore = "      - uses: actions/cache/restore@v6
+        with:
+          key: pre-commit|${{ runner.os }}|${{ steps.python.outputs.python-version }}|x
+";
+    let in_order = format!("{setup}{restore}");
+    let restored_first = format!("{restore}{setup}");
+    let second_without = format!(
+        "{in_order}      - uses: actions/cache@v6\n        with:\n          key: pre-commit|x\n"
+    );
+    let unspaced = altered(
+        PYTHON,
+        "${{ steps.python.outputs.python-version }}",
+        "${{steps.python.outputs.python-version}}",
+    );
+    assert_eq!(
+        strings(&python_problems(&[("ci", &document(&unspaced))])),
+        Vec::<String>::new()
+    );
     refused(
         PYTHON,
         |workflow| python_problems(&[("ci", workflow)]),
@@ -883,6 +916,8 @@ fn ci_and_the_warm_up_name_one_exact_python() {
                 &[keyless],
             ),
             ("        id: python\n", "", &[keyless]),
+            (&in_order, &restored_first, &[keyless]),
+            (&in_order, &second_without, &[keyless]),
             (
                 "actions/setup-python@v7",
                 "actions/other@v7",

@@ -557,15 +557,19 @@ fn command_reads_advisories(words: &[&str], audit_command: &str) -> bool {
     !without_advisories
 }
 
-/// A comparison that holds for one leg of a matrix.
-static ONE_LEG: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?:matrix\.[\w.-]+|strategy\.job-index) == "));
+/// A comparison with one written value, which picks one leg of a matrix.
+static ONE_LEG: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"(?:matrix\.[\w.-]+|strategy\.job-index) == (?:'[^']*'|\d+|true|false)")
+});
+
+/// A negated group, which turns one leg into all the others.
+static NEGATED: LazyLock<Regex> = LazyLock::new(|| regex(r"!\s*\("));
 
 /// What is wrong with the Rust build caches of `workflows` (each a file and its document): a step
 /// with a `key` beside its `shared-key`, which rust-cache ignores, so two caches share one entry;
 /// a shared key saved by more than one step, or by every leg of a matrix, which race to write it;
-/// and one no step saves, which nothing ever restores. Workflows without a Rust cache are a problem too: the check would pass on
-/// nothing.
+/// and one no step saves, which nothing ever restores. Workflows without a Rust cache are a problem
+/// too: the check would pass on nothing.
 #[must_use]
 pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -601,9 +605,9 @@ pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
                 let one_leg = ["matrix.", "strategy.job-index"]
                     .iter()
                     .any(|leg| shared.contains(leg))
-                    || save
-                        .as_ref()
-                        .is_some_and(|save| ONE_LEG.is_match(save) && !save.contains("||"));
+                    || save.as_ref().is_some_and(|save| {
+                        ONE_LEG.is_match(save) && !save.contains("||") && !NEGATED.is_match(save)
+                    });
                 if matrix.is_some() && saves && !one_leg {
                     problems.push(Problem::at(
                         *file,
@@ -701,26 +705,34 @@ pub fn python_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
     problems
 }
 
-/// A job that restores the pre-commit cache by a key that leaves out the Python it set up.
+/// A job with a step that restores the pre-commit cache by a key without the version of a Python set
+/// up before it.
 fn restore_problem(file: &str, name: &str, steps: &[Value]) -> Option<Problem> {
-    let key = steps
-        .iter()
-        .filter(|step| CACHES.iter().any(|action| uses(step, action)))
-        .filter_map(|step| input(step, "key"))
-        .find(|key| key.starts_with("pre-commit"))?;
-    let python = steps
-        .iter()
-        .find(|step| uses(step, SETUP_PYTHON))
-        .and_then(|step| step.get("id"))
-        .map(scalar_text)
-        .unwrap_or_default();
-    let resolved = format!("${{{{ steps.{python}.outputs.python-version }}}}");
-    (!key.contains(&resolved)).then(|| {
+    /// An expression inside a longer text.
+    static EXPRESSION: LazyLock<Regex> = LazyLock::new(|| regex(r"\$\{\{\s*(.*?)\s*\}\}"));
+    let lacks_python = |(index, step): (usize, &Value)| {
+        if !CACHES.iter().any(|action| uses(step, action)) {
+            return false;
+        }
+        let Some(key) = input(step, "key").filter(|key| key.starts_with("pre-commit")) else {
+            return false;
+        };
+        let resolved: Vec<String> = steps[..index]
+            .iter()
+            .filter(|step| uses(step, SETUP_PYTHON))
+            .filter_map(|step| step.get("id"))
+            .map(|id| format!("steps.{}.outputs.python-version", scalar_text(id)))
+            .collect();
+        !EXPRESSION
+            .captures_iter(&key)
+            .any(|expression| resolved.iter().any(|version| *version == expression[1]))
+    };
+    steps.iter().enumerate().any(lacks_python).then(|| {
         Problem::at(
             file,
             format!(
                 "{name} restores the pre-commit cache by a key without the Python version it set \
-                 up, so it never finds the warm-up's entry"
+                 up before, so it never finds the warm-up's entry"
             ),
         )
     })
