@@ -52,7 +52,7 @@ static RULE: LazyLock<Regex> = LazyLock::new(|| {
 /// it and the toolchain that reads the graph.
 static DENY_INPUT: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"^(Makefile|\.?deny[^/]*\.toml|rust-toolchain(\.toml)?|\.mk/.*|(.*/)?\.cargo/.*|scripts/bootstrap-mk-common\.sh|(.*/)?Cargo\.(toml|lock))$",
+        r"(?s)^(Makefile|\.?deny[^/]*\.toml|rust-toolchain(\.toml)?|\.mk/.*|(.*/)?\.cargo/.*|scripts/bootstrap-mk-common\.sh|(.*/)?Cargo\.(toml|lock))$",
     )
 });
 
@@ -104,10 +104,9 @@ impl ChangeRules {
                     .collect::<Result<_, _>>()?
             };
             let glob = regex::escape(&parts[2]).replace(r"\*", ".*");
-            rules.push(Rule {
-                outputs,
-                glob: regex(&format!("(?s)^{glob}$")),
-            });
+            let glob = Regex::new(&format!("(?s)^{glob}$"))
+                .map_err(|_| refused("holds a glob too large to compile"))?;
+            rules.push(Rule { outputs, glob });
         }
         if rules.is_empty() {
             return Err(Problem::at(file, "has no rule"));

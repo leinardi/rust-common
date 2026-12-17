@@ -101,6 +101,13 @@ fn what_the_action_refuses_is_refused() {
         let problem = ChangeRules::parse("r", content).unwrap_err();
         assert_eq!(problem.to_string(), want, "{content:?}");
     }
+    let endless = format!("code src/{}x\n", "*".repeat(100_000));
+    let problem = ChangeRules::parse("r", &endless).unwrap_err().to_string();
+    assert!(
+        problem.starts_with("r: line 1 holds a glob too large to compile"),
+        "{}",
+        &problem[..80]
+    );
 }
 
 #[test]
@@ -138,6 +145,7 @@ fn every_gap_in_a_repositorys_rules_is_found() {
         ".mk/rust.mk",
         ".cargo/config.toml",
         "crates/a/.cargo/config.toml",
+        "a\nb/Cargo.toml",
         "scripts/bootstrap-mk-common.sh",
         "Cargo.toml",
         "crates/a/Cargo.toml",
@@ -146,8 +154,8 @@ fn every_gap_in_a_repositorys_rules_is_found() {
         assert_eq!(
             strings(&hidden.problems(&tracked(&[path]), &[])),
             [
-                format!("r: a change to \"{path}\" does not need deps"),
-                format!("r: a change to \"{path}\" does not need code"),
+                format!("r: a change to {path:?} does not need deps"),
+                format!("r: a change to {path:?} does not need code"),
             ]
         );
     }

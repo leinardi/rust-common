@@ -45,6 +45,8 @@ const CI_RESULT: &str = "leinardi/gh-composite-actions/ci-result";
 const CHECKOUT: &str = "actions/checkout";
 const RUST_CACHE: &str = "Swatinem/rust-cache";
 const SETUP_PYTHON: &str = "actions/setup-python";
+/// The actions that restore a cache by a key.
+const CACHES: &[&str] = &["actions/cache", "actions/cache/restore"];
 /// The repository of the actions that run one pre-commit hook on a pull request's files. Each sets up
 /// Python itself, a floating release when it is given none, and restores the warm-up's cache.
 const HOOK_ACTIONS: &str = "leinardi/gha-pre-commit-reviewdog-actions/";
@@ -122,7 +124,7 @@ impl<'wiring> JobSkip<'wiring> {
         };
         if let Some(and) = self.and {
             condition.push_str(" && ");
-            condition.push_str(and);
+            condition.push_str(&grouped(and));
         }
         condition
     }
@@ -218,7 +220,7 @@ impl CiWiring<'_> {
             return problems;
         };
         problems.extend(unconditional_problem(self.file, name, CI_RESULT, verdict));
-        if input(verdict, "needs").as_deref().map(expression) != Some("toJSON(needs)") {
+        if input(verdict, "needs").as_deref().and_then(delimited) != Some("toJSON(needs)") {
             problems.push(self.problem(format!(
                 "{name} does not pass needs as ${{{{ toJSON(needs) }}}}"
             )));
@@ -307,7 +309,7 @@ impl CiWiring<'_> {
                 .map(scalar_text)
                 .unwrap_or_default();
             let wanted = format!("steps.changes.outputs.{output}");
-            if expression(&declared) != wanted {
+            if delimited(&declared) != Some(wanted.as_str()) {
                 problems.push(self.problem(format!(
                     "{name} does not declare its {output} output as ${{{{ {wanted} }}}}"
                 )));
@@ -376,7 +378,7 @@ impl GatedSteps<'_> {
         let decided = "steps.changes.outputs.code != 'false'";
         let wanted = self.guard.map_or_else(
             || decided.to_owned(),
-            |guard| format!("{guard} && {decided}"),
+            |guard| format!("{} && {decided}", grouped(guard)),
         );
         let decision = all.iter().position(|step| uses(step, CI_CHANGES));
         let later = all
@@ -391,7 +393,8 @@ impl GatedSteps<'_> {
                 )));
             }
             if condition(step).as_deref() == Some(wanted.as_str()) {
-                under += 1;
+                // A message is not the work the job is required for.
+                under += usize::from(!only_prints(step));
             } else if !only_prints(step) {
                 problems.push(at(format!(
                     "{name}: {} does not run if: {wanted}",
@@ -405,7 +408,9 @@ impl GatedSteps<'_> {
             )));
         }
         let skipped = "steps.changes.outputs.code == 'false'";
-        let guarded = self.guard.map(|guard| format!("{guard} && {skipped}"));
+        let guarded = self
+            .guard
+            .map(|guard| format!("{} && {skipped}", grouped(guard)));
         if !later.iter().any(|step| {
             let condition = condition(step);
             only_prints(step)
@@ -490,7 +495,8 @@ impl AuditSplit<'_> {
 /// its sight.
 fn reads_advisories(step: &Value, audit_command: &str) -> bool {
     /// A message that substitutes nothing: what it names, it does not run.
-    static MESSAGE: LazyLock<Regex> = LazyLock::new(|| regex(r#"\becho (?:"[^"`$\\]*"|'[^']*')"#));
+    static MESSAGE: LazyLock<Regex> =
+        LazyLock::new(|| regex(r#"\b(?:echo|printf)(?: (?:"[^"`$\\]*"|'[^']*'))+"#));
     if uses(step, "EmbarkStudios/cargo-deny-action") {
         return true;
     }
@@ -505,7 +511,10 @@ fn reads_advisories(step: &Value, audit_command: &str) -> bool {
         .map(|line| line.split(" #").next().unwrap_or_default().trim())
         .filter(|line| !line.starts_with('#'))
         .flat_map(|line| line.split(['&', '|', ';', '(', ')', '`']))
-        .filter(|command| !command.trim().starts_with("echo "))
+        .filter(|command| {
+            let command = command.trim();
+            !command.starts_with("echo ") && !command.starts_with("printf ")
+        })
         .any(|command| {
             let words: Vec<&str> = command
                 .split_whitespace()
@@ -548,6 +557,10 @@ fn command_reads_advisories(words: &[&str], audit_command: &str) -> bool {
     !without_advisories
 }
 
+/// A comparison that holds for one leg of a matrix.
+static ONE_LEG: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(?:matrix\.[\w.-]+|strategy\.job-index) == "));
+
 /// What is wrong with the Rust build caches of `workflows` (each a file and its document): a step
 /// with a `key` beside its `shared-key`, which rust-cache ignores, so two caches share one entry;
 /// a shared key saved by more than one step, or by every leg of a matrix, which race to write it;
@@ -581,17 +594,22 @@ pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
                     ));
                 }
                 let save = input(step, "save-if");
-                let saves = save.as_ref().is_none_or(|save| save != "false");
-                let one_leg = [Some(&shared), save.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|text| text.contains("matrix.") || text.contains("strategy.job-index"));
+                // rust-cache reads the input whatever its case.
+                let saves = save
+                    .as_ref()
+                    .is_none_or(|save| !save.eq_ignore_ascii_case("false"));
+                let one_leg = ["matrix.", "strategy.job-index"]
+                    .iter()
+                    .any(|leg| shared.contains(leg))
+                    || save
+                        .as_ref()
+                        .is_some_and(|save| ONE_LEG.is_match(save) && !save.contains("||"));
                 if matrix.is_some() && saves && !one_leg {
                     problems.push(Problem::at(
                         *file,
                         format!(
                             "every leg of {name}'s matrix saves the Rust cache {shared}; name the leg \
-                             in shared-key or save-if"
+                             in shared-key, or compare it with one value in save-if"
                         ),
                     ));
                 }
@@ -627,7 +645,8 @@ static EXACT_PYTHON: LazyLock<Regex> = LazyLock::new(|| regex(r"^\d+\.\d+\.\d+$"
 
 /// What is wrong unless every step of `workflows` that sets up Python, with `actions/setup-python` or
 /// inside an action of `gha-pre-commit-reviewdog-actions`, and the pre-commit warm-up name one exact
-/// Python release. The resolved version is part of the pre-commit cache's
+/// Python release, and every job that restores the pre-commit cache has the version it set up in the
+/// key, as the warm-up's entry has. The resolved version is part of the pre-commit cache's
 /// key, so a floating one changes the key on the day a new Python reaches the runners, and CI then
 /// builds every hook environment until the next warm-up.
 #[must_use]
@@ -645,6 +664,7 @@ pub fn python_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
         None => problems.push(Problem::at(file, format!("{what} names no Python release"))),
     };
     let (mut steps_found, mut warm_ups) = (0, 0);
+    let mut keyless = Vec::new();
     for (file, workflow) in workflows {
         for name in jobs(workflow).keys() {
             let Some(job) = job(workflow, name) else {
@@ -658,11 +678,13 @@ pub fn python_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
                 steps_found += 1;
                 pinned(file, name, input(step, "python-version"));
             }
+            keyless.extend(restore_problem(file, name, steps(job)));
             for step in steps(job).iter().filter(|step| runs_a_hook(step)) {
                 pinned(file, name, input(step, "python-version"));
             }
         }
     }
+    problems.extend(keyless);
     for (count, what) in [
         (steps_found, "sets up Python"),
         (warm_ups, "warms up the pre-commit cache"),
@@ -677,6 +699,31 @@ pub fn python_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
         problems.extend(one_value("Python", &[], &found));
     }
     problems
+}
+
+/// A job that restores the pre-commit cache by a key that leaves out the Python it set up.
+fn restore_problem(file: &str, name: &str, steps: &[Value]) -> Option<Problem> {
+    let key = steps
+        .iter()
+        .filter(|step| CACHES.iter().any(|action| uses(step, action)))
+        .filter_map(|step| input(step, "key"))
+        .find(|key| key.starts_with("pre-commit"))?;
+    let python = steps
+        .iter()
+        .find(|step| uses(step, SETUP_PYTHON))
+        .and_then(|step| step.get("id"))
+        .map(scalar_text)
+        .unwrap_or_default();
+    let resolved = format!("${{{{ steps.{python}.outputs.python-version }}}}");
+    (!key.contains(&resolved)).then(|| {
+        Problem::at(
+            file,
+            format!(
+                "{name} restores the pre-commit cache by a key without the Python version it set \
+                 up, so it never finds the warm-up's entry"
+            ),
+        )
+    })
 }
 
 /// The checkout and the decision that must open a job: the merge commit with both its parents and
@@ -770,6 +817,23 @@ fn input(step: &Value, name: &str) -> Option<String> {
     step.get("with")?.get(name).map(scalar_text)
 }
 
+/// What `${{ }}` holds, where GitHub takes a bare text literally.
+fn delimited(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix("${{")?
+        .strip_suffix("}}")
+        .map(str::trim)
+}
+
+/// A condition as one operand of `&&`, which binds more tightly than `||`.
+fn grouped(condition: &str) -> String {
+    if condition.contains("||") {
+        format!("({condition})")
+    } else {
+        condition.to_owned()
+    }
+}
+
 /// The `if:` of a job or a step, without its `${{ }}` and with single spaces.
 fn condition(node: &Value) -> Option<String> {
     let written = scalar_text(node.get("if")?);
@@ -798,14 +862,16 @@ fn commands(step: &Value) -> Vec<&str> {
 }
 
 /// Whether a step runs `command` whenever its job runs, and fails the job when it fails. The command
-/// is the whole script, but for comments and the shell's options: as one line of a longer one it
-/// could sit under a shell condition, or before a line that hides its failure.
+/// is the whole script, but for comments and the shell's options before it: as one line of a longer
+/// one it could sit under a shell condition, or before a line that hides its failure, which even
+/// `set` does in a shell without `-e`.
 fn runs(step: &Value, command: &str) -> bool {
     static OPTIONS: LazyLock<Regex> =
         LazyLock::new(|| regex(r"^set (?:-[eux]+(?: -o pipefail)?|-[eux]*o pipefail)$"));
     let lines: Vec<&str> = commands(step)
         .into_iter()
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !OPTIONS.is_match(line))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .skip_while(|line| OPTIONS.is_match(line))
         .collect();
     lines == [command] && step.get("if").is_none() && step.get("continue-on-error").is_none()
 }

@@ -100,7 +100,12 @@ fn every_tracked_file_has_a_rule() {
     let repo = meta::repo();
     let rules =
         ChangeRules::parse(RULES, &repo.read(RULES)).unwrap_or_else(|problem| panic!("{problem}"));
-    let problems = rules.problems(&repo.tracked(&[]), &[WORKFLOW]);
+    let tracked = repo.tracked(&[]);
+    // The listing reaches the root, the hidden directories and the crates.
+    for path in ["Cargo.lock", WORKFLOW, "crates/repo-meta/src/ci.rs"] {
+        assert!(tracked.iter().any(|file| file == path), "no {path} listed");
+    }
+    let problems = rules.problems(&tracked, &[WORKFLOW]);
     assert!(problems.is_empty(), "{}", report(&problems));
     assert_eq!(rules.outputs("README.md"), Some(&[][..]));
 }

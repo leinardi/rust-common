@@ -195,6 +195,11 @@ fn each_hole_in_the_result_job_is_refused() {
             ),
             (
                 "needs: ${{ toJSON(needs) }}",
+                "needs: toJSON(needs)",
+                &["ci: ci-result does not pass needs as ${{ toJSON(needs) }}"],
+            ),
+            (
+                "needs: ${{ toJSON(needs) }}",
                 "needs: '{}'",
                 &["ci: ci-result does not pass needs as ${{ toJSON(needs) }}"],
             ),
@@ -500,6 +505,32 @@ fn the_advisories_are_read_by_the_audit_job_alone() {
     );
 }
 
+/// An extra condition that allows either of two things must not override the decision.
+#[test]
+fn an_alternative_in_a_condition_is_grouped() {
+    let either = "needs.credentials.outputs.pull == 'true' || github.actor == 'x'";
+    let skip = JobSkip::unneeded("image", Output::Heavy).and(either);
+    let decided = "!cancelled() && needs.changes.outputs.heavy != 'false'";
+    assert_eq!(
+        skip.condition("changes"),
+        format!("{decided} && ({either})")
+    );
+    let guard = "env.FROM_FORK != 'true' || env.TRUSTED == 'true'";
+    let gated = GatedSteps {
+        guard: Some(guard),
+        ..GATED
+    };
+    let grouped = SUITE
+        .replace("env.FROM_FORK != 'true' && ", &format!("({guard}) && "))
+        .replace("if: env.FROM_FORK != 'true'\n", &format!("if: {guard}\n"));
+    assert_eq!(
+        strings(&gated.problems(&document(&grouped))),
+        Vec::<String>::new()
+    );
+    let loose = grouped.replace(&format!("({guard})"), guard);
+    assert!(!gated.problems(&document(&loose)).is_empty());
+}
+
 /// What a shell can wrap around a command that reads the advisories, and what only looks like one.
 #[test]
 fn a_command_is_found_wherever_the_shell_runs_it() {
@@ -514,6 +545,7 @@ fn a_command_is_found_wherever_the_shell_runs_it() {
         "echo \"::group::audit\"; make rust-deny",
         "echo y | cargo deny check",
         "echo \"$(make rust-deny)\"",
+        "printf '%s' \"$(make rust-deny)\"",
         "out=$(make rust-deny 2>&1)",
         "out=\"$(cargo deny check)\"",
         "out=`cargo deny check`",
@@ -526,6 +558,9 @@ fn a_command_is_found_wherever_the_shell_runs_it() {
     for script in [
         "echo \"run make rust-deny; or (make audit-deps)\"",
         "echo 'make rust-deny && cargo audit'",
+        "printf '%s\\n' 'make rust-deny'",
+        "printf \"%s: make rust-deny\" hint",
+        "echo see make rust-deny",
         "cargo binstall --no-confirm cargo-deny",
         "command -v cargo-deny",
         "cargo deny -V",
@@ -553,6 +588,15 @@ fn the_audit_runs_whatever_stands_before_it() {
     ] {
         assert_eq!(audit(script), Vec::<String>::new(), "{script}");
     }
+    let last = altered(
+        WORKFLOW,
+        "      - run: make rust-deny\n",
+        "      - run: |\n          make rust-deny\n          set -u\n",
+    );
+    assert_eq!(
+        strings(&AUDIT.problems(&document(&last))),
+        ["ci: audit does not run make rust-deny unconditionally"]
+    );
     for script in ["set -e; exit 0", "set -n", "set -e && exit 0", "true"] {
         assert_eq!(
             audit(script),
@@ -643,6 +687,11 @@ fn a_gated_job_skips_its_steps_only_on_the_decision() {
                 ],
             ),
             (
+                "        run: make test\n",
+                "        run: echo \"Tests moved to another job\"\n",
+                &[nothing],
+            ),
+            (
                 "if: steps.changes.outputs.code == 'false'",
                 "if: steps.changes.outputs.code == 'nope'",
                 &[silent],
@@ -715,7 +764,7 @@ fn each_shared_rust_cache_has_one_writer_and_no_ignored_key() {
             ),
             (
                 "save-if: ${{ github.ref == 'refs/heads/main' }}",
-                "save-if: \"false\"",
+                "save-if: \"False\"",
                 &["no step saves the Rust cache ci, so nothing restores it"],
             ),
             (
@@ -723,7 +772,7 @@ fn each_shared_rust_cache_has_one_writer_and_no_ignored_key() {
                 "  image:\n    strategy:\n      matrix:\n        arch: [amd64, arm64]\n",
                 &[
                     "ci: every leg of image's matrix saves the Rust cache ci-static; name the leg \
-                     in shared-key or save-if",
+                     in shared-key, or compare it with one value in save-if",
                 ],
             ),
         ],
@@ -739,6 +788,25 @@ fn each_shared_rust_cache_has_one_writer_and_no_ignored_key() {
         "shared-key: ci-static-${{ matrix.arch }}",
     );
     assert_eq!(cache_problems(&[("ci", &document(&legs))]), []);
+    // One of them saves the shared key, or a condition that does not tell them apart.
+    for (save, found) in [
+        ("matrix.arch == 'amd64'", 0),
+        ("strategy.job-index == 0", 0),
+        ("matrix.arch != ''", 1),
+        ("matrix.arch == 'amd64' || matrix.arch == 'arm64'", 1),
+    ] {
+        let legs = altered(
+            &altered(
+                CACHES,
+                "  image:\n",
+                "  image:\n    strategy:\n      matrix:\n        arch: [amd64, arm64]\n",
+            ),
+            "shared-key: ci-static\n",
+            &format!("shared-key: ci-static\n          save-if: ${{{{ {save} }}}}\n"),
+        );
+        let problems = cache_problems(&[("ci", &document(&legs))]);
+        assert_eq!(problems.len(), found, "{save}: {problems:?}");
+    }
     // The same key saved by another workflow.
     let document = document(CACHES);
     assert_eq!(
@@ -758,8 +826,12 @@ const PYTHON: &str = "jobs:
   hooks:
     steps:
       - uses: actions/setup-python@v7
+        id: python
         with:
           python-version: \"3.15.3\"
+      - uses: actions/cache/restore@v6
+        with:
+          key: pre-commit|${{ runner.os }}|${{ steps.python.outputs.python-version }}|x
   yamllint:
     steps:
       - uses: leinardi/gha-pre-commit-reviewdog-actions/yamllint@v2
@@ -774,6 +846,8 @@ const PYTHON: &str = "jobs:
 
 #[test]
 fn ci_and_the_warm_up_name_one_exact_python() {
+    let keyless = "ci: hooks restores the pre-commit cache by a key without the Python version it \
+                   set up, so it never finds the warm-up's entry";
     refused(
         PYTHON,
         |workflow| python_problems(&[("ci", workflow)]),
@@ -804,9 +878,18 @@ fn ci_and_the_warm_up_name_one_exact_python() {
                 &["ci: warm-up names no Python release"],
             ),
             (
+                "|${{ steps.python.outputs.python-version }}",
+                "",
+                &[keyless],
+            ),
+            ("        id: python\n", "", &[keyless]),
+            (
                 "actions/setup-python@v7",
                 "actions/other@v7",
-                &["no job sets up Python; the Python check would pass on nothing"],
+                &[
+                    keyless,
+                    "no job sets up Python; the Python check would pass on nothing",
+                ],
             ),
             (
                 "pre-commit-warmup.yaml@v1",
