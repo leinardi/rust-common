@@ -10,8 +10,7 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Extracted from swarm-scheduler-exporter/.mk/audit-deps.mk at c9e79afa8810; the scheduled-scan
-# mention dropped, since this repository has no image to scan.
+# Extracted from swarm-scheduler-exporter/.mk/audit-deps.mk at c9e79afa8810.
 
 ifndef MK_LOCAL_AUDIT_DEPS_INCLUDED
 MK_LOCAL_AUDIT_DEPS_INCLUDED := 1
@@ -20,8 +19,11 @@ MK_LOCAL_AUDIT_DEPS_INCLUDED := 1
 # advisory database, with cargo-deny as configured in deny.toml. It is not reachability-aware: any
 # advisory against a crate in the graph counts, which is why every ignore in deny.toml carries a
 # reason. It needs the network for the database, so it runs when Cargo.toml, Cargo.lock or
-# deny.toml change (the cargo-deny hook, with every check), on every pull request (CI's rust job),
-# and deliberately here. CARGO and RUST_DENY_ARGS (--workspace) come from make-common's rust.mk.
+# deny.toml change (the cargo-deny hook, with every check), on a pull request that changes an input
+# of make rust-deny (CI's audit job, as .github/ci-changes.rules decides), at every release
+# (release.yaml's audit) and every week (scheduled-scan), and deliberately here. CI's rust job runs
+# rust-deny-offline instead: licences, bans and sources, no advisories. CARGO and RUST_DENY_ARGS
+# (--workspace) come from make-common's rust.mk.
 
 .PHONY: audit-deps
 audit-deps: ## Check every Rust dependency against the RustSec advisories (cargo-deny; network required)

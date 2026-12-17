@@ -1,0 +1,37 @@
+name: Scheduled scan
+
+# An advisory is published on its own schedule, not on this repository's: CI reads the advisories only
+# for a change of the dependencies, so this looks for a new one against main's every week.
+on:
+  schedule:
+    # Mondays, 06:47 UTC: off the hour, when scheduled runs pile up.
+    - cron: "47 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }} @ ${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # cargo-deny reads the graph through cargo metadata, with the pinned toolchain.
+      - name: Set up Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Set up cargo-deny
+        uses: leinardi/gh-composite-actions/setup-cargo-deny@653088eb158889f64905968d2a1a11d42436d5f4 # v1.6.0
+
+      - name: Check the Rust dependencies with cargo-deny
+        run: make rust-deny

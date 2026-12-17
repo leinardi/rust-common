@@ -67,19 +67,21 @@ tag always marks a tree whose crates carry version `X.Y.Z`:
 
 1. Dispatch the **Release** workflow (`release.yaml`) from `main`. Leave the version empty to derive
    it from the commits since the last tag, or pass one (e.g. `0.3.0` or `v0.3.0`); tick *dry run*
-   first to see what it would do. It refuses a version not above every release tag and above the
-   crates' current version. `make release-bump` writes the version to `[workspace.package]` in the
-   root `Cargo.toml` (every crate inherits it; the internal `meta` crate keeps its own) and to the
-   workspace entries of `Cargo.lock`, and the workflow pushes it as the one commit of a
-   `release/vX.Y.Z` branch and opens a `chore(release): bump version to X.Y.Z` pull request, with
-   CI dispatched on it.
+   first to see what it would do. It stops on an advisory against `main`'s dependencies, and refuses
+   a version not above every release tag and above the crates' current version. `make release-bump`
+   writes the version to `[workspace.package]` in the root `Cargo.toml` (every crate inherits it;
+   the internal `meta` crate keeps its own) and to the workspace entries of `Cargo.lock`, and the
+   workflow pushes it as the one commit of a `release/vX.Y.Z` branch and opens a
+   `chore(release): bump version to X.Y.Z` pull request, with CI dispatched on it.
 2. Review and merge that pull request with a merge commit once CI is green. Do not push to the
    branch or use "Update branch": dispatch the Release workflow again with the same version.
 3. The push to `main` runs the same workflow: it checks that the merge is exactly that bump pull
-   request, waits for CI on the merge commit, then
+   request, waits for CI on the merge commit, checks the advisories again, which that run skips,
+   then
    [`simple-tag-and-release`](https://github.com/leinardi/gh-reusable-workflows/blob/main/.github/workflows/simple-tag-and-release.md)
    tags `vX.Y.Z` on it, creates the release with generated notes, and moves `vMAJOR` and `latest`
-   when it is the highest release. A failed run is finished by re-running it.
+   when it is the highest release. A failed run is finished by re-running it, except on an advisory
+   published since the dispatch: that needs a fix on `main` and a release with a higher version.
 
 - **The version is chosen at dispatch.** If `main` moves before the bump pull request is merged,
   close it and dispatch again, so the version counts the new commits.

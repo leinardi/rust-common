@@ -1,13 +1,15 @@
 name: Release
 
 # Both halves of a release, on gh-reusable-workflows:
-#   - a dispatch (bump) resolves the version (explicit, or derived by svu from the Conventional
-#     Commits since the last vX.Y.Z tag), writes it into the crates' version (`[workspace.package]
-#     version` in Cargo.toml, and the workspace entries of Cargo.lock) with `make release-bump`,
-#     and opens the release/vX.Y.Z pull request, with CI dispatched on it;
-#   - merging that pull request (release) is checked to be exactly that bump, waits for CI on the
-#     merge commit, and publish tags vX.Y.Z on it and creates the GitHub release, so a release tag
-#     always marks a tree whose crates carry its version.
+#   - a dispatch checks the advisories (audit), then (bump) resolves the version (explicit, or
+#     derived by svu from the Conventional Commits since the last vX.Y.Z tag), writes it into the
+#     crates' version (`[workspace.package] version` in Cargo.toml, and the workspace entries of
+#     Cargo.lock) with `make release-bump`, and opens the release/vX.Y.Z pull request, with CI
+#     dispatched on it;
+#   - merging that pull request (release) is checked to be exactly that bump and waits for CI on the
+#     merge commit; audit reads the advisories again, which that CI run skips; and publish tags
+#     vX.Y.Z on it and creates the GitHub release, so a release tag always marks a tree whose crates
+#     carry its version.
 # See CONTRIBUTING.md (Releasing).
 on:
   workflow_dispatch:
@@ -31,8 +33,11 @@ permissions:
 
 # No concurrency group here: each reusable workflow has its own, never cancelled.
 jobs:
+  # After the audit, so a version is not spent on a bump that a known advisory would stop after its
+  # merge. !cancelled(): the audit needs release, which a dispatch skips.
   bump:
-    if: github.event_name == 'workflow_dispatch'
+    needs: audit
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.audit.result == 'success' }}
     permissions:
       contents: write
       pull-requests: write
@@ -57,8 +62,34 @@ jobs:
       version_command: python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
       allowed_files: Cargo.toml Cargo.lock
 
-  publish:
+  # The advisories, which CI reads only on a pull request that changes the dependencies: on main
+  # before the bump, and again on the commit about to be tagged.
+  audit:
     needs: release
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.outputs.release == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # cargo-deny reads the graph through cargo metadata, with the pinned toolchain.
+      - name: Set up Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Set up cargo-deny
+        uses: leinardi/gh-composite-actions/setup-cargo-deny@653088eb158889f64905968d2a1a11d42436d5f4 # v1.6.0
+
+      - name: Check the Rust dependencies with cargo-deny
+        run: make rust-deny
+
+  publish:
+    needs:
+      - release
+      - audit
     if: needs.release.outputs.release == 'true'
     permissions:
       contents: write
