@@ -31,7 +31,8 @@
 //! - [`toolchain`]: one value per pin across files ([`toolchain::one_value`]), with presets
 //!   for the Rust release in `rust-toolchain.toml`, Cargo's `rust-version` and a Dockerfile, and
 //!   [`toolchain::make_value`].
-//! - [`ci`]: `ci-result` needs every gate, `pre-commit-all` skips only hooks a needed job runs.
+//! - [`ci`]: `ci-result` needs every gate, `pre-commit-all` skips only hooks a needed job runs, and
+//!   a job or a step is skipped only on an explicit decision that the change cannot affect it.
 //! - [`git_pins`]: the `tag` and `version` pins of a consumer's dependencies on this workspace's
 //!   git repository agree with the release and with each other.
 //! - [`vacuous`]: no gate carries a flag that makes it pass on nothing.
