@@ -55,7 +55,8 @@ The Makefile pulls shared snippets from `leinardi/make-common@v1` into `.mk/` on
 | `.github/workflows/scheduled-scan.yaml` | the advisories against `main`, weekly |
 | `.github/workflows/release.yaml` | the **Release** workflow, on gh-reusable-workflows: a dispatch checks the advisories (`audit`), writes the crates' version (`make release-bump`) on a `release/vX.Y.Z` branch and opens its pull request (`version-bump-pr`); its merge is checked and waited on (`release-on-merge`), audited again and tagged `vX.Y.Z` (`simple-tag-and-release`) |
 | `.github/workflows/pre-commit-warmup.yaml` | refreshes the pre-commit cache on `main` (hook config change, weekly) and prunes the older entries |
-| `scripts/` | the licence-header check, the make-common bootstrap, the release bump (`release-bump.sh` and its `release-bump.test.sh`, behind `make release-bump` and `make release-bump-test` in `.mk/release.mk`) and the Claude Code `rustfmt` hook (`scripts/hooks/rustfmt-on-edit.sh`, wired in `.claude/settings.json`) |
+| `.license-headers.conf` | which files carry the licence header and its text, for make-common's `check-license-headers` hook |
+| `scripts/` | the make-common bootstrap, the release bump (`release-bump.sh` and its `release-bump.test.sh`, behind `make release-bump` and `make release-bump-test` in `.mk/release.mk`) and the Claude Code `rustfmt` hook (`scripts/hooks/rustfmt-on-edit.sh`, wired in `.claude/settings.json`) |
 | `.agents/skills/` | project skills; `.claude/skills` is a symlink to it |
 
 The meta-tests (`cargo test -p meta`) need nothing beyond cargo and git. They run the `repo-meta`
@@ -122,12 +123,11 @@ having found nothing to check.
 ## Licence headers
 
 Every Rust and shell source, the Makefile and every repo-local `.mk` snippet carries the
-MIT OR Apache-2.0 header, with the year of the file's first commit
-(`scripts/check-license-headers.sh`, the `check-license-headers` hook). Copy it from an existing
-file of the same kind; `.idea/copyright/` holds the same text for IntelliJ. A file extracted from a
-consumer gets this header in place of its original one, whatever that was (MIT, Apache-2.0 or
-GPL-3.0): the author relicenses it here. The make-common files are exempt: they carry make-common's
-own header.
+MIT OR Apache-2.0 header, with the year of the file's first commit (`.license-headers.conf`, read by
+make-common's `check-license-headers` hook). Copy it from an existing file of the same kind;
+`.idea/copyright/` holds the same text for IntelliJ. A file extracted from a consumer gets this
+header in place of its original one, whatever that was (MIT, Apache-2.0 or GPL-3.0): the author
+relicenses it here. The make-common files are exempt: they carry make-common's own header.
 
 ## Conventions
 
@@ -191,7 +191,7 @@ Run before considering an edit done. `make check` applies to every row.
 | `.github/workflows/**`, `.github/dependabot.yml` | `pre-commit run actionlint --all-files`; reason through each trigger the workflow has (pull request, push, dispatch, schedule) |
 | `.pre-commit-config.yaml`, `Makefile`, `.mk/*.mk` in `MK_LOCAL_FILES` | `make check`, `make help` |
 | `scripts/bootstrap-mk-common.sh`, the make-common `.mk` files | never by hand: port the change to make-common, then `make mk-common-update` and `make help` |
-| `scripts/check-license-headers.sh` | run it, and see a file without the header fail it |
+| `.license-headers.conf` | `pre-commit run check-license-headers --all-files`, and see a file without the header fail it |
 | `scripts/release-bump.sh`, `scripts/release-bump.test.sh`, `.mk/release.mk` | `make release-bump-test`; `make release-bump VERSION=<higher>` changes only the version lines (then `git checkout Cargo.toml Cargo.lock`) |
 | `meta/**` | `cargo test -p meta` |
 | `**/*.md`, `.agents/skills/**` | `pre-commit run lychee --all-files` (offline links and fragments); prose wraps at 100 columns |
