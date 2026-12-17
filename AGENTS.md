@@ -23,6 +23,7 @@ make rust-fmt             # cargo fmt --all (rust-fmt-check only checks)
 make rust-doc             # cargo doc --workspace --all-features --no-deps, warnings as errors
 make rust-feature-matrix  # each crate on its own under every set in feature-sets.toml
 make rust-deny            # cargo-deny: advisories, licences, bans and sources (network required)
+make rust-deny-offline    # the same without the advisories, offline after cargo fetch --locked
 make audit-deps           # cargo-deny advisories only (network required)
 make check                # pre-commit on all files: the local gate, as CI's pre-commit-all
 make check-stage          # pre-commit on the staged files only
@@ -49,8 +50,10 @@ The Makefile pulls shared snippets from `leinardi/make-common@v1` into `.mk/` on
 | `feature-sets.toml` | the per-crate feature sets `make rust-feature-matrix` lints (`-D warnings`) and tests; its format is documented at its top |
 | `deny.toml`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml` | cargo-deny policy, clippy settings (no application bans), formatting, the pinned toolchain |
 | `Makefile`, `.mk/`, `scripts/bootstrap-mk-common.sh` | make-common: shared snippets in `MK_COMMON_FILES`, local ones in `MK_LOCAL_FILES` |
-| `.github/workflows/ci.yaml` | `pre-commit-all`, `rust`, `feature-matrix`, `conventional-commits` and the `ci-result` aggregator; the reviewdog jobs on pull requests |
-| `.github/workflows/release.yaml` | the **Release** workflow, on gh-reusable-workflows: a dispatch writes the crates' version (`make release-bump`) on a `release/vX.Y.Z` branch and opens its pull request (`version-bump-pr`); its merge is checked and waited on (`release-on-merge`) and tagged `vX.Y.Z` (`simple-tag-and-release`) |
+| `.github/workflows/ci.yaml` | `pre-commit-all`, `rust`, `feature-matrix`, `conventional-commits`, `changes`, `audit` (the advisories, skipped when `changes` finds no dependency input changed and off pull requests) and the `ci-result` aggregator; the reviewdog jobs on pull requests |
+| `.github/ci-changes.rules` | which paths the `audit` job reads, for gh-composite-actions' `ci-changes`; a pull request is judged by its base's copy |
+| `.github/workflows/scheduled-scan.yaml` | the advisories against `main`, weekly |
+| `.github/workflows/release.yaml` | the **Release** workflow, on gh-reusable-workflows: a dispatch checks the advisories (`audit`), writes the crates' version (`make release-bump`) on a `release/vX.Y.Z` branch and opens its pull request (`version-bump-pr`); its merge is checked and waited on (`release-on-merge`), audited again and tagged `vX.Y.Z` (`simple-tag-and-release`) |
 | `.github/workflows/pre-commit-warmup.yaml` | refreshes the pre-commit cache on `main` (hook config change, weekly) and prunes the older entries |
 | `scripts/` | the licence-header check, the make-common bootstrap, the release bump (`release-bump.sh` and its `release-bump.test.sh`, behind `make release-bump` and `make release-bump-test` in `.mk/release.mk`) and the Claude Code `rustfmt` hook (`scripts/hooks/rustfmt-on-edit.sh`, wired in `.claude/settings.json`) |
 | `.agents/skills/` | project skills; `.claude/skills` is a symlink to it |
@@ -58,14 +61,15 @@ The Makefile pulls shared snippets from `leinardi/make-common@v1` into `.mk/` on
 The meta-tests (`cargo test -p meta`) need nothing beyond cargo and git. They run the `repo-meta`
 crate's checks on this repository, with its parameters: every workspace member opts into the
 workspace lints (`workspace_lints.rs`); the Rust line and one ShellCheck are pinned everywhere
-(`toolchain.rs`); no gate passes on nothing (`vacuous_flags.rs`); `ci-result` needs every gate,
-every skipped hook is run elsewhere (`ci_gates.rs`); `feature-sets.toml` covers every crate and
-every feature it declares, while the matrix fails a set that leaves a warning (`feature_sets.rs`, on
-`meta/src`); and `repo_meta::boundary::TABLE` classifies every third-party dependency of every
-crate and lists exactly the root re-exports, while `boundary::check` reads real `cargo metadata`
-(`boundary_table.rs`, on `meta/src`). Each test file also runs its checks on a scratch tree or an
-altered copy with a planted violation, so none is trusted on the strength of having found nothing
-to check.
+(`toolchain.rs`); no gate passes on nothing (`vacuous_flags.rs`); `ci-result` needs every gate and
+accepts only the agreed skips, every skipped hook is run elsewhere, the CI caches have one writer
+each and every file has a rule in `ci-changes.rules` (`ci_gates.rs`); `feature-sets.toml` covers
+every crate and every feature it declares, while the matrix fails a set that leaves a warning
+(`feature_sets.rs`, on `meta/src`); and `repo_meta::boundary::TABLE` classifies every third-party
+dependency of every crate and lists exactly the root re-exports, while `boundary::check` reads real
+`cargo metadata` (`boundary_table.rs`, on `meta/src`). Each test file also runs its checks on a
+scratch tree or an altered copy with a planted violation, so none is trusted on the strength of
+having found nothing to check.
 
 ### Generated or vendored: never hand-edit
 
@@ -133,9 +137,10 @@ own header.
 - Give every workflow a top-level `permissions: contents: read`, and widen it only on the job that
   needs more.
 - Pass `${{ }}` expressions into `run:` scripts through `env:`, never inline them in the script.
-- A new gating CI job is added to `ci-result`'s `needs`. A hook that needs a system tool gets that
-  tool installed in `pre-commit-all`; a hook that a dedicated job runs instead is listed in
-  `pre-commit-all`'s `SKIP`, with the job named in a comment.
+- A new gating CI job is added to `ci-result`'s `needs` and to the `jobs` it passes the action, and
+  a file no rule of `.github/ci-changes.rules` matches gets one. A hook that needs a system tool
+  gets that tool installed in `pre-commit-all`; a hook that a dedicated job runs instead is listed
+  in `pre-commit-all`'s `SKIP`, with the job named in a comment.
 - Prose in Markdown wraps at 100 columns (markdownlint `line-length`, `.editorconfig`); tables, code
   blocks and headings may run longer.
 

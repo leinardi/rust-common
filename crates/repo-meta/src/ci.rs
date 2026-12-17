@@ -13,12 +13,23 @@
 
 //! The CI gates are required: every job of the CI workflow that is a gate rather than an
 //! annotation is needed by the aggregator job, the one required check, and the pre-commit job
-//! skips only hooks a needed job runs instead.
+//! skips only hooks a needed job runs instead ([`CiGates`]).
+//!
+//! [`CiWiring`], [`GatedSteps`], [`AuditSplit`], [`cache_problems`] and [`python_problems`] check how
+//! the jobs a change cannot affect are skipped, and [`ChangeRules`] reads the rules that decide it.
 //!
 //! Extracted from swarm-device-access/meta/tests/ci_gates.rs at 8b4ab3a3e417 (the gates and the
 //! skips).
 
+mod rules;
+mod wiring;
+
 use std::collections::BTreeMap;
+
+pub use rules::{ChangeRules, Output};
+pub use wiring::{
+    AuditSplit, CiWiring, GatedSteps, JobSkip, SkipWhen, cache_problems, python_problems,
+};
 
 use crate::Problem;
 use crate::yaml::{Job, Value};
