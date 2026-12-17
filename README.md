@@ -184,9 +184,9 @@ swarm-rootless-docker's `label_arguments_are_supplied`; and every check that run
 droast.
 
 What upstream tools check instead: Markdown links and fragments are lychee's (a pre-commit hook,
-`--offline --include-fragments`), and the licence headers are each repository's own
-`scripts/check-license-headers.sh` and its hook. A pin outside the Rust presets is a `PinSource`
-with the project's own pattern, held by `one_value`.
+`--offline --include-fragments`), and the licence headers are make-common's `check-license-headers`
+hook's, from each repository's own `.license-headers.conf`. A pin outside the Rust presets is a
+`PinSource` with the project's own pattern, held by `one_value`.
 
 | Module | What it checks |
 | --- | --- |

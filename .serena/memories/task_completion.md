@@ -10,5 +10,6 @@ every row. Most common:
 - `meta/**`: `cargo test -p meta`.
 - `**/*.md`: `cargo test -p meta --test docs`; prose wraps at 100 columns.
 - New file: MIT OR Apache-2.0 header with the year of first commit
-  (`scripts/check-license-headers.sh`); an extracted file also names its origin.
+  (`.license-headers.conf`, the `check-license-headers` hook); an extracted file also names its
+  origin.
 - New files must be staged before `make check`: pre-commit skips untracked files.
