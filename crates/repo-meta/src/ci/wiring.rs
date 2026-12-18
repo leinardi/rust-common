@@ -557,23 +557,46 @@ fn command_reads_advisories(words: &[&str], audit_command: &str) -> bool {
     !without_advisories
 }
 
-/// A comparison with one written value, which picks one leg of a matrix.
-static ONE_LEG: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?:matrix\.[\w.-]+|strategy\.job-index) == (?:'[^']*'|\d+|true|false)")
-});
+/// A context a `save-if` term or a `shared-key` expression may read a leg by.
+static LEGGED: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b(?:matrix|strategy)\b"));
 
-/// A negated group, which turns one leg into all the others.
-static NEGATED: LazyLock<Regex> = LazyLock::new(|| regex(r"!\s*\("));
+/// A quoted text in an expression, its `''` escapes included.
+static QUOTED: LazyLock<Regex> = LazyLock::new(|| regex(r"'(?:[^']|'')*'"));
+
+/// An expression inside a `shared-key`.
+static KEY_EXPRESSION: LazyLock<Regex> = LazyLock::new(|| regex(r"(?s)\$\{\{(.*?)\}\}"));
+
+/// One term of a `save-if` this check reads: a matrix value or the leg's index compared with
+/// `==` to a literal it decodes whole, on either side.
+static TERM: LazyLock<Regex> = LazyLock::new(|| {
+    let literal = r"'(?:[^']|'')*'|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|true|false|null";
+    let what = r"(?i:matrix)(?:\.[A-Za-z_][\w-]*)+|(?i:strategy\.job-index)";
+    regex(&format!(
+        r"^(?:(?P<what>{what})\s*==\s*(?P<literal>{literal})|(?P<first>{literal})\s*==\s*(?P<last>{what}))$"
+    ))
+});
 
 /// What is wrong with the Rust build caches of `workflows` (each a file and its document): a step
 /// with a `key` beside its `shared-key`, which rust-cache ignores, so two caches share one entry;
-/// a shared key saved by more than one step, or by every leg of a matrix, which race to write it;
-/// and one no step saves, which nothing ever restores. Workflows without a Rust cache are a problem
-/// too: the check would pass on nothing.
+/// a shared key saved by more than one step, or by more than one leg of a matrix, which race to
+/// write it; and one no step saves, which nothing ever restores. Workflows without a Rust cache are
+/// a problem too: the check would pass on nothing.
+///
+/// A step of a matrix job is one writer only when it is unique across the matrix as GitHub expands
+/// it (the axes crossed, `exclude` removed, `include` added): its `shared-key`, rendered for each
+/// leg that saves (`${{ matrix.<path> }}` and `${{ strategy.job-index }}` alone), differs from leg
+/// to leg. A leg saves unless its `save-if` rules it out, which this check reads only as a plain
+/// top-level `&&` of terms: each that reads a leg compares a matrix value or
+/// `strategy.job-index` with a literal (`==`, either side), and the others, which read no leg, are
+/// ignored; `false` or `${{ false }}` saves nothing. It declines, with a problem, to certify any
+/// other `save-if` that reads a leg, a key it cannot render, or a comparison it cannot evaluate on a
+/// leg no other term rules out. A matrix given as an expression has legs no one can read here, so
+/// only `strategy.job-index` tells them apart; and a `save-if` that selects no leg saves nothing.
 #[must_use]
 pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
     let mut problems = Vec::new();
-    let mut writers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // By rust-cache's prefix-key and the key each leg that saves renders.
+    let mut writers: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     let mut caches = 0;
     for (file, workflow) in workflows {
         for name in jobs(workflow).keys() {
@@ -585,7 +608,10 @@ pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
                 .and_then(|strategy| strategy.get("matrix"));
             for step in steps(job).iter().filter(|step| uses(step, RUST_CACHE)) {
                 caches += 1;
-                let Some(shared) = input(step, "shared-key") else {
+                // rust-cache trims its inputs; an empty shared-key keys by the job.
+                let Some(shared) =
+                    input(step, "shared-key").filter(|shared| !shared.trim().is_empty())
+                else {
                     continue;
                 };
                 if let Some(key) = input(step, "key") {
@@ -597,29 +623,39 @@ pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
                         ),
                     ));
                 }
-                let save = input(step, "save-if");
-                // rust-cache reads the input whatever its case.
-                let saves = save
-                    .as_ref()
-                    .is_none_or(|save| !save.eq_ignore_ascii_case("false"));
-                let one_leg = ["matrix.", "strategy.job-index"]
-                    .iter()
-                    .any(|leg| shared.contains(leg))
-                    || save.as_ref().is_some_and(|save| {
-                        ONE_LEG.is_match(save) && !save.contains("||") && !NEGATED.is_match(save)
-                    });
-                if matrix.is_some() && saves && !one_leg {
-                    problems.push(Problem::at(
-                        *file,
-                        format!(
-                            "every leg of {name}'s matrix saves the Rust cache {shared}; name the leg \
-                             in shared-key, or compare it with one value in save-if"
-                        ),
-                    ));
+                let saving = saving(input(step, "save-if").as_deref());
+                let saves = saving != Ok(Saving::Never);
+                let (problem, rendered) = match (&saving, matrix) {
+                    (Err(why), Some(_)) => (
+                        Some(format!(
+                            "{name}'s {why}; it declines to count the writers of the Rust cache \
+                             {shared}"
+                        )),
+                        Vec::new(),
+                    ),
+                    (Ok(Saving::When(pins)), Some(matrix)) => {
+                        leg_problem(name, &shared, pins, matrix)
+                    }
+                    (Ok(Saving::Never), Some(matrix)) => (None, every_key(&shared, matrix)),
+                    _ => (None, Vec::new()),
+                };
+                if let Some(problem) = problem {
+                    problems.push(Problem::at(*file, problem));
                 }
-                let writing = writers.entry(shared).or_default();
-                if saves {
-                    writing.push(format!("{name} ({file})"));
+                let prefix = input(step, "prefix-key")
+                    .map(|prefix| prefix.trim().to_owned())
+                    .filter(|prefix| !prefix.is_empty())
+                    .unwrap_or_else(|| "v0-rust".to_owned());
+                let keys = if rendered.is_empty() {
+                    vec![shared.trim().to_owned()]
+                } else {
+                    rendered
+                };
+                for key in keys {
+                    let writing = writers.entry((prefix.clone(), key)).or_default();
+                    if saves {
+                        writing.push(format!("{name} ({file})"));
+                    }
                 }
             }
         }
@@ -629,7 +665,7 @@ pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
             "no workflow uses rust-cache; the check would pass on nothing",
         ));
     }
-    for (shared, writing) in writers {
+    for ((_, shared), writing) in writers {
         match writing.len() {
             1 => {}
             0 => problems.push(Problem::new(format!(
@@ -642,6 +678,571 @@ pub fn cache_problems(workflows: &[(&str, &Value)]) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// How a `save-if` saves: never, or on the legs every pinned value (a matrix path or
+/// `strategy.job-index`, with the literal it is compared to) selects.
+#[derive(Clone, Debug, PartialEq)]
+enum Saving {
+    Never,
+    When(Vec<(String, Literal)>),
+}
+
+/// How `save` saves, as this check reads it: `false` (in any case) or `${{ false }}` never,
+/// nothing or anything that reads no leg always, and a `&&` of terms otherwise, where a term that
+/// reads no leg is ignored and each other one must be a [`TERM`]. `Err` for what reads a leg in
+/// any other way (`||`, `!`, a group, another comparison, a literal it cannot decode whole).
+fn saving(save: Option<&str>) -> Result<Saving, String> {
+    let Some(save) = save.map(str::trim) else {
+        return Ok(Saving::When(Vec::new()));
+    };
+    let legged = |text: &str| LEGGED.is_match(&QUOTED.replace_all(text, "''"));
+    let whole = save
+        .strip_prefix("${{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .map(str::trim)
+        .filter(|inner| !inner.contains("${{") && !inner.contains("}}"));
+    let Some(inner) = whole else {
+        if legged(save) {
+            return Err(format!("save-if {save} reads a leg inside a longer text"));
+        }
+        // rust-cache saves on an empty input or true, whatever its case, and on nothing else;
+        // a text around an expression may render either.
+        return Ok(
+            if save.contains("${{") || save.is_empty() || save.eq_ignore_ascii_case("true") {
+                Saving::When(Vec::new())
+            } else {
+                Saving::Never
+            },
+        );
+    };
+    if inner == "false" {
+        return Ok(Saving::Never);
+    }
+    if !legged(inner) {
+        return Ok(Saving::When(Vec::new()));
+    }
+    let unread = || {
+        format!(
+            "save-if {save} is not a plain && of comparisons of a matrix value or \
+             strategy.job-index with a literal"
+        )
+    };
+    let mut pins = Vec::new();
+    for term in conjuncts(inner).ok_or_else(unread)? {
+        if !legged(term) {
+            continue;
+        }
+        let found = TERM.captures(term).ok_or_else(unread)?;
+        let (Some(what), Some(raw)) = (
+            found.name("what").or_else(|| found.name("last")),
+            found.name("literal").or_else(|| found.name("first")),
+        ) else {
+            return Err(unread());
+        };
+        let literal = Literal::read(raw.as_str()).ok_or_else(unread)?;
+        pins.push((what.as_str().to_lowercase(), literal));
+    }
+    Ok(Saving::When(pins))
+}
+
+/// The terms of the top-level `&&` of `expression` outside quotes and parentheses; `None` when it
+/// holds `||` or a `!` that negates (not `!=`) outside quotes, or its quotes or parentheses do not
+/// close.
+fn conjuncts(expression: &str) -> Option<Vec<&str>> {
+    let bytes = expression.as_bytes();
+    let (mut depth, mut quoted, mut start, mut at) = (0_i32, false, 0, 0);
+    let mut terms = Vec::new();
+    while at < bytes.len() {
+        let byte = bytes[at];
+        // A '' escape closes the text and opens it again.
+        if quoted {
+            quoted = byte != b'\'';
+        } else {
+            match byte {
+                b'\'' => quoted = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                b'|' => return None,
+                b'!' if bytes.get(at + 1) != Some(&b'=') => return None,
+                b'&' if bytes.get(at + 1) == Some(&b'&') => {
+                    if depth == 0 {
+                        terms.push(expression[start..at].trim());
+                        start = at + 2;
+                    }
+                    at += 1;
+                }
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    if quoted || depth != 0 {
+        return None;
+    }
+    terms.push(expression[start..].trim());
+    Some(terms)
+}
+
+/// What is wrong with the legs of `job`'s `matrix` that save the Rust cache `shared` on the legs
+/// `pins` select, if anything: more than one of them under one rendered key, none at all, or a
+/// matrix this check cannot expand, a comparison it cannot evaluate as GitHub would or a key it
+/// cannot render, where it declines to certify; and the keys the saving legs render, none when it
+/// declines.
+fn leg_problem(
+    job: &str,
+    shared: &str,
+    pins: &[(String, Literal)],
+    matrix: &Value,
+) -> (Option<String>, Vec<String>) {
+    let declined = |problem: String| (Some(problem), Vec::new());
+    let legs = match legs(matrix) {
+        Ok(legs) => legs,
+        Err(Unexpanded::TooLarge) => {
+            return declined(format!(
+                "{job}'s matrix has more than {MAX_LEGS} legs before exclude, too large to check \
+                 the writers of the Rust cache {shared}"
+            ));
+        }
+        Err(Unexpanded::Expression) => return (expression_problem(job, shared, pins), Vec::new()),
+    };
+    if let Some(problem) = order_problem(job, shared, matrix, pins) {
+        return declined(problem);
+    }
+    let mut saving = Vec::new();
+    for (index, leg) in legs.iter().enumerate() {
+        // A term that rules the leg out wins over one this check cannot compare, in any order.
+        let mut ruled_out = false;
+        let mut unknown = None;
+        for (what, literal) in pins {
+            let value = if what == "strategy.job-index" {
+                Value::from(index)
+            } else {
+                what.strip_prefix("matrix.")
+                    .and_then(|path| value_at(leg, path))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            match literal.equals(&value) {
+                Some(true) => {}
+                Some(false) => ruled_out = true,
+                None => unknown = unknown.or(Some(what)),
+            }
+        }
+        if ruled_out {
+            continue;
+        }
+        if let Some(what) = unknown {
+            return declined(format!(
+                "{job}'s save-if compares {what} with a value this check cannot compare on the leg \
+                 {}; it declines to count the writers of the Rust cache {shared}",
+                describe(leg)
+            ));
+        }
+        saving.push((index, leg));
+    }
+    if saving.is_empty() {
+        return declined(format!(
+            "the save-if of {job} selects no leg of its matrix, so it never saves the Rust cache \
+             {shared}"
+        ));
+    }
+    let mut keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (index, leg) in saving {
+        match render(shared, index, leg) {
+            Ok(key) => keys.entry(key).or_default().push(describe(leg)),
+            Err(why) => {
+                return declined(format!(
+                    "the shared-key {shared} of {job} {why}; it declines to count the writers of \
+                     that Rust cache"
+                ));
+            }
+        }
+    }
+    let rendered = keys.keys().cloned().collect();
+    (sharing_problem(job, shared, legs.len(), keys), rendered)
+}
+
+/// What is wrong when legs of `job`'s matrix of `count` legs save under one key of `keys`.
+fn sharing_problem(
+    job: &str,
+    shared: &str,
+    count: usize,
+    keys: BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    // The first of the largest groups.
+    let sharing = keys
+        .into_values()
+        .reduce(|largest, group| {
+            if group.len() > largest.len() {
+                group
+            } else {
+                largest
+            }
+        })
+        .unwrap_or_default();
+    if sharing.len() < 2 {
+        None
+    } else if sharing.len() == count {
+        Some(format!(
+            "every leg of {job}'s matrix saves the Rust cache {shared}; name the leg in shared-key, \
+             or compare it with one value in save-if"
+        ))
+    } else {
+        Some(format!(
+            "{} legs of {job}'s matrix save the Rust cache {shared} under one key ({}); name what \
+             tells them apart in shared-key, or compare it with one value in save-if",
+            sharing.len(),
+            sharing.join("; ")
+        ))
+    }
+}
+
+/// The key `shared` renders for the leg at `index`, trimmed as rust-cache reads it: each
+/// `${{ matrix.<path> }}` its value (a text as it is, nothing for a missing one), each
+/// `${{ strategy.job-index }}` the index. `Err` with why this check does not render it: any other
+/// expression or one left open, a matrix value that is a list or a map, the index beside a matrix
+/// value (whose leg order this check does not keep), or a key that renders empty (where rust-cache
+/// keys by the job instead).
+fn render(shared: &str, index: usize, leg: &Leg) -> Result<String, String> {
+    static PATH: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"^(?i:matrix)\.([A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*)$"));
+    let unrendered =
+        |what: &str| format!("holds {what}, which this check does not render for each leg");
+    let mut key = String::new();
+    let mut last = 0;
+    let (mut by_index, mut by_value) = (false, false);
+    for found in KEY_EXPRESSION.captures_iter(shared) {
+        let (Some(whole), Some(inner)) = (found.get(0), found.get(1)) else {
+            continue;
+        };
+        key.push_str(&shared[last..whole.start()]);
+        last = whole.end();
+        let inner = inner.as_str().trim();
+        if inner.eq_ignore_ascii_case("strategy.job-index") {
+            by_index = true;
+            key.push_str(&index.to_string());
+            continue;
+        }
+        let path = PATH
+            .captures(inner)
+            .and_then(|path| path.get(1))
+            .ok_or_else(|| unrendered(whole.as_str()))?;
+        by_value = true;
+        match value_at(leg, path.as_str()) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => key.push_str(text),
+            Some(value @ (Value::Bool(_) | Value::Number(_))) => key.push_str(&scalar_text(value)),
+            Some(Value::Array(_) | Value::Object(_)) => return Err(unrendered(whole.as_str())),
+        }
+    }
+    let rest = &shared[last..];
+    if rest.contains("${{") {
+        return Err(unrendered("an expression left open"));
+    }
+    key.push_str(rest);
+    if by_index && by_value {
+        return Err(
+            "names strategy.job-index beside a matrix value, whose leg order this check does not \
+             keep"
+                .to_owned(),
+        );
+    }
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "renders empty on the leg {}, where rust-cache keys by the job instead",
+            describe(leg)
+        ));
+    }
+    Ok(key.to_owned())
+}
+
+/// The keys every leg of `matrix` renders `shared` to; none when this check cannot render one.
+fn every_key(shared: &str, matrix: &Value) -> Vec<String> {
+    let Ok(legs) = legs(matrix) else {
+        return Vec::new();
+    };
+    let keys: Result<BTreeSet<String>, String> = legs
+        .iter()
+        .enumerate()
+        .map(|(index, leg)| render(shared, index, leg))
+        .collect();
+    keys.map(|keys| keys.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Why `job`'s `pins` name no leg this check can find, if they do not: the legs cross their
+/// axes in key order, not as written, so an index names a leg here only on a matrix of one axis.
+fn order_problem(
+    job: &str,
+    shared: &str,
+    matrix: &Value,
+    pins: &[(String, Literal)],
+) -> Option<String> {
+    let axes = matrix.as_object().map_or(0, |matrix| {
+        matrix
+            .keys()
+            .filter(|key| *key != "include" && *key != "exclude")
+            .count()
+    });
+    let pinned = |index: bool| {
+        pins.iter()
+            .any(|(what, _)| (what == "strategy.job-index") == index)
+    };
+    (axes > 1 && pinned(true) && pinned(false)).then(|| {
+        format!(
+            "{job}'s save-if compares strategy.job-index and a matrix value on a matrix of \
+             {axes} axes, whose leg order this check does not keep; it declines to count the \
+             writers of the Rust cache {shared}"
+        )
+    })
+}
+
+/// What is wrong with a cache of a job whose matrix is an expression: only `strategy.job-index`
+/// tells its legs apart, and only its first leg, index 0, is sure to exist.
+fn expression_problem(job: &str, shared: &str, pins: &[(String, Literal)]) -> Option<String> {
+    // Only an expression that is the index alone gives each leg a key of its own.
+    let mut by_index = false;
+    let mut other = None;
+    for found in KEY_EXPRESSION.captures_iter(shared) {
+        let inner = found.get(1).map_or("", |inner| inner.as_str().trim());
+        if inner.eq_ignore_ascii_case("strategy.job-index") {
+            by_index = true;
+        } else {
+            other = other.or(Some(inner));
+        }
+    }
+    let open = KEY_EXPRESSION.replace_all(shared, "").contains("${{");
+    let indexed = pins.iter().any(|(what, _)| what == "strategy.job-index");
+    if !by_index && !indexed {
+        return Some(format!(
+            "{job}'s matrix is an expression, so only strategy.job-index tells its legs apart; name \
+             it in the shared-key of the Rust cache {shared}, or compare it with one value in save-if"
+        ));
+    }
+    if let Some(what) = other
+        .map(|inner| format!("${{{{ {inner} }}}}"))
+        .or_else(|| open.then(|| "an expression left open".to_owned()))
+    {
+        return Some(format!(
+            "the shared-key {shared} of {job} holds {what}, which this check does not render for \
+             a matrix given as an expression; it declines to count the writers of that Rust cache"
+        ));
+    }
+    let first = Value::from(0);
+    let sure = pins.iter().all(|(what, literal)| {
+        what == "strategy.job-index" && literal.equals(&first) == Some(true)
+    });
+    (!sure).then(|| {
+        format!(
+            "{job}'s matrix is an expression, so this check cannot tell whether its save-if \
+             selects a leg that exists; compare strategy.job-index with 0 alone, for the Rust \
+             cache {shared}"
+        )
+    })
+}
+
+/// A literal a `save-if` compares with, decoded.
+#[derive(Clone, Debug, PartialEq)]
+enum Literal {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Null,
+}
+
+impl Literal {
+    /// A quoted text (`''` an escaped quote), a plain decimal number, a boolean or `null`; `None`
+    /// for anything else.
+    fn read(raw: &str) -> Option<Self> {
+        if let Some(text) = raw
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            return Some(Self::Text(text.replace("''", "'")));
+        }
+        match raw {
+            "true" => Some(Self::Bool(true)),
+            "false" => Some(Self::Bool(false)),
+            "null" => Some(Self::Null),
+            _ => text_number(raw)
+                .filter(|_| !raw.is_empty())
+                .map(Self::Number),
+        }
+    }
+
+    /// Whether GitHub finds `value` equal to this literal: texts compared case-insensitively,
+    /// anything else as numbers (null and false 0, true 1, a text as [`text_number`] reads it);
+    /// `None` for an array, an object or a text this check does not read as a number.
+    fn equals(&self, value: &Value) -> Option<bool> {
+        if let (Value::String(found), Self::Text(wanted)) = (value, self) {
+            return Some(found.to_lowercase() == wanted.to_lowercase());
+        }
+        let found = match value {
+            Value::Null => 0.0,
+            Value::Bool(flag) => f64::from(u8::from(*flag)),
+            Value::Number(number) => number.as_f64()?,
+            Value::String(text) => text_number(text)?,
+            Value::Array(_) | Value::Object(_) => return None,
+        };
+        let wanted = match self {
+            Self::Text(text) => text_number(text)?,
+            Self::Number(number) => *number,
+            Self::Bool(flag) => f64::from(u8::from(*flag)),
+            Self::Null => 0.0,
+        };
+        #[expect(clippy::float_cmp, reason = "GitHub compares the numbers exactly")]
+        Some(found == wanted)
+    }
+}
+
+/// A text as a number, where this check reads it as GitHub does: empty is 0, a plain decimal
+/// (an optional sign, digits, an optional fraction and exponent) its value; `None` for anything
+/// else (`0x10`, `Infinity`, a space around it, a word), which this check does not compare.
+fn text_number(text: &str) -> Option<f64> {
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$"));
+    if text.is_empty() {
+        Some(0.0)
+    } else if NUMBER.is_match(text) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// The most legs this check expands, counted before `exclude`: far beyond GitHub's 256 jobs per
+/// matrix, so only a matrix GitHub refuses meets it.
+const MAX_LEGS: usize = 4096;
+
+/// Why a matrix's legs are not known here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unexpanded {
+    /// The matrix, an axis, or its `include` or `exclude` list is an expression.
+    Expression,
+    /// Its axes cross into more than [`MAX_LEGS`] legs.
+    TooLarge,
+}
+
+/// One leg of a matrix: each axis and `include` key with its value.
+type Leg = serde_json::Map<String, Value>;
+
+/// The legs of `matrix` as GitHub expands it: every combination of the axes, less those an
+/// `exclude` entry matches, then each `include` entry added to every combination whose axes it
+/// does not change, or as a leg of its own when it fits none.
+fn legs(matrix: &Value) -> Result<Vec<Leg>, Unexpanded> {
+    let Value::Object(matrix) = matrix else {
+        return Err(Unexpanded::Expression);
+    };
+    let entries = |key: &str| -> Result<Vec<&Leg>, Unexpanded> {
+        match matrix.get(key) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(entries)) => entries
+                .iter()
+                .map(Value::as_object)
+                .collect::<Option<_>>()
+                .ok_or(Unexpanded::Expression),
+            Some(_) => Err(Unexpanded::Expression),
+        }
+    };
+    let mut axes = Vec::new();
+    let mut size: usize = 1;
+    for (axis, values) in matrix {
+        if axis == "include" || axis == "exclude" {
+            continue;
+        }
+        let Value::Array(values) = values else {
+            return Err(Unexpanded::Expression);
+        };
+        size = size
+            .checked_mul(values.len())
+            .filter(|size| *size <= MAX_LEGS)
+            .ok_or(Unexpanded::TooLarge)?;
+        axes.push((axis, values));
+    }
+    let mut legs = vec![Leg::new()];
+    for (axis, values) in &axes {
+        legs = legs
+            .iter()
+            .flat_map(|leg| {
+                values.iter().map(move |value| {
+                    let mut leg = leg.clone();
+                    leg.insert((*axis).clone(), value.clone());
+                    leg
+                })
+            })
+            .collect();
+    }
+    if axes.is_empty() {
+        legs.clear();
+    }
+    for exclude in entries("exclude")? {
+        legs.retain(|leg| {
+            !exclude
+                .iter()
+                .all(|(key, value)| leg.get(key).is_some_and(|found| contains(found, value)))
+        });
+    }
+    let original = legs.len();
+    let is_axis = |key: &str| axes.iter().any(|(axis, _)| axis.as_str() == key);
+    for include in entries("include")? {
+        let mut added = false;
+        for leg in &mut legs[..original] {
+            if include
+                .iter()
+                .all(|(key, value)| !is_axis(key) || leg.get(key) == Some(value))
+            {
+                leg.extend(
+                    include
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                added = true;
+            }
+        }
+        if !added {
+            legs.push(include.clone());
+        }
+    }
+    Ok(legs)
+}
+
+/// Whether `found` holds `wanted`: equal, or an object with every key of `wanted` holding its
+/// value, as an `exclude` entry matches.
+fn contains(found: &Value, wanted: &Value) -> bool {
+    match (found, wanted) {
+        (Value::Object(found), Value::Object(wanted)) => wanted
+            .iter()
+            .all(|(key, value)| found.get(key).is_some_and(|inner| contains(inner, value))),
+        _ => found == wanted,
+    }
+}
+
+/// The value at the dotted `path` of a leg, each name matched whatever its case.
+fn value_at<'leg>(leg: &'leg Leg, path: &str) -> Option<&'leg Value> {
+    // GitHub ignores the case of a property's name.
+    let field = |map: &'leg Leg, name: &str| {
+        map.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    };
+    let mut parts = path.split('.');
+    let first = field(leg, parts.next()?)?;
+    parts.try_fold(first, |value, part| field(value.as_object()?, part))
+}
+
+/// A leg as `axis=value` pairs.
+fn describe(leg: &Leg) -> String {
+    leg.iter()
+        .map(|(key, value)| format!("{key}={}", scalar_text(value)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A Python release with its patch: 3.14.2, never 3.14 or 3.x.

@@ -798,7 +798,12 @@ fn each_shared_rust_cache_has_one_writer_and_no_ignored_key() {
     for (save, found) in [
         ("matrix.arch == 'amd64'", 0),
         ("strategy.job-index == 0", 0),
-        ("matrix.primary == true", 0),
+        (
+            "matrix.arch == 'AMD64' && github.ref == 'refs/heads/main'",
+            0,
+        ),
+        // No leg has it, so none saves.
+        ("matrix.primary == true", 1),
         ("matrix.arch != ''", 1),
         ("matrix.arch == matrix.arch", 1),
         ("!(matrix.arch == 'amd64')", 1),
@@ -830,6 +835,431 @@ fn each_shared_rust_cache_has_one_writer_and_no_ignored_key() {
         strings(&cache_problems(&[])),
         ["no workflow uses rust-cache; the check would pass on nothing"]
     );
+}
+
+/// The expanded matrix: a step is one writer only when the values its shared-key names and its
+/// save-if pins tell its legs apart, across the axes, `exclude` and `include`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of matrices, each with the one problem it must give or none"
+)]
+fn a_cache_is_unique_across_the_expanded_matrix() {
+    let job = |strategy: &str, shared: &str, save: &str| {
+        format!(
+            "jobs:\n  image:\n    strategy:\n{strategy}    steps:\n      - uses: Swatinem/rust-cache@v2\n        \
+             with:\n          shared-key: {shared}\n{save}"
+        )
+    };
+    let two_axes = "      matrix:\n        arch: [amd64, arm64]\n        tier: [smoke, full]\n";
+    let include = "      matrix:\n        include:\n          - arch: amd64\n            tier: smoke\n          \
+                   - arch: amd64\n            tier: full\n          - arch: arm64\n            tier: smoke\n";
+    let expression = "      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}\n";
+    let excluded = format!("{two_axes}        exclude:\n          - tier: full\n");
+    let primary = format!(
+        "{two_axes}        include:\n          - arch: amd64\n            tier: smoke\n            primary: true\n"
+    );
+    for (what, strategy, shared, save, wanted) in [
+        (
+            "two axes, one named",
+            two_axes,
+            "ci-${{ matrix.arch }}",
+            "",
+            Some(
+                "ci: 2 legs of image's matrix save the Rust cache ci-${{ matrix.arch }} under one \
+                 key (arch=amd64 tier=smoke; arch=amd64 tier=full); name what tells them apart in \
+                 shared-key, or compare it with one value in save-if",
+            ),
+        ),
+        (
+            "two axes, both named",
+            two_axes,
+            "ci-${{ matrix.arch }}-${{ matrix.tier }}",
+            "",
+            None,
+        ),
+        (
+            "two axes, one named and the other pinned",
+            two_axes,
+            "ci-${{ matrix.arch }}",
+            "          save-if: ${{ matrix.tier == 'smoke' && github.ref == 'refs/heads/main' }}\n",
+            None,
+        ),
+        (
+            "two axes, the other pinned under ||",
+            two_axes,
+            "ci-${{ matrix.arch }}",
+            "          save-if: ${{ matrix.tier == 'smoke' || github.ref == 'refs/heads/main' }}\n",
+            Some("is not a plain && of comparisons"),
+        ),
+        (
+            "two axes, the other excluded",
+            &excluded,
+            "ci-${{ matrix.arch }}",
+            "",
+            None,
+        ),
+        (
+            "an include entry that marks one leg",
+            &primary,
+            "ci",
+            "          save-if: ${{ matrix.primary == true }}\n",
+            None,
+        ),
+        (
+            "two include entries sharing the named value",
+            include,
+            "ci-${{ matrix.arch }}",
+            "",
+            Some(
+                "ci: 2 legs of image's matrix save the Rust cache ci-${{ matrix.arch }} under one \
+                 key (arch=amd64 tier=smoke; arch=amd64 tier=full)",
+            ),
+        ),
+        (
+            "the include entries pinned apart",
+            include,
+            "ci-${{ matrix.arch }}",
+            "          save-if: ${{ matrix.tier == 'smoke' }}\n",
+            None,
+        ),
+        (
+            "the job index",
+            two_axes,
+            "ci",
+            "          save-if: ${{ strategy.job-index == 0 }}\n",
+            None,
+        ),
+        (
+            "a matrix given as an expression",
+            expression,
+            "ci-${{ matrix.arch }}",
+            "",
+            Some(
+                "ci: image's matrix is an expression, so only strategy.job-index tells its legs \
+                 apart; name it in the shared-key of the Rust cache ci-${{ matrix.arch }}, or \
+                 compare it with one value in save-if",
+            ),
+        ),
+        (
+            "an expression with the job index",
+            expression,
+            "ci",
+            "          save-if: ${{ strategy.job-index == 0 }}\n",
+            None,
+        ),
+        (
+            "the job index beyond the legs",
+            two_axes,
+            "ci",
+            "          save-if: ${{ strategy.job-index == 5 }}\n",
+            Some("selects no leg"),
+        ),
+        (
+            "the job index in the key, under a pin no leg has",
+            two_axes,
+            "ci-${{ strategy.job-index }}",
+            "          save-if: ${{ matrix.arch == 'riscv64' }}\n",
+            Some("selects no leg"),
+        ),
+        (
+            "an expression with a later job index",
+            expression,
+            "ci",
+            "          save-if: ${{ strategy.job-index == 1 }}\n",
+            Some("cannot tell whether its save-if selects a leg that exists"),
+        ),
+        (
+            "a decimal written longer",
+            "      matrix:\n        rust: [1.7, 1.8]\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 1.70 }}\n",
+            None,
+        ),
+        (
+            "a text that reads as the number",
+            "      matrix:\n        rust: ['1.70', '1.80']\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 1.7 }}\n",
+            None,
+        ),
+        (
+            "a missing value, which GitHub reads as false",
+            two_axes,
+            "ci",
+            "          save-if: ${{ matrix.flag == false && matrix.arch == 'amd64' && matrix.tier == 'smoke' }}\n",
+            None,
+        ),
+        (
+            "a missing value is not true",
+            two_axes,
+            "ci",
+            "          save-if: ${{ matrix.flag == true }}\n",
+            Some("selects no leg"),
+        ),
+        (
+            "a text that is no number",
+            two_axes,
+            "ci",
+            "          save-if: ${{ matrix.arch == 0 }}\n",
+            Some("declines to count"),
+        ),
+        (
+            "an object compared",
+            "      matrix:\n        target:\n          - os: linux\n          - os: mac\n",
+            "ci",
+            "          save-if: ${{ matrix.target == 'linux' }}\n",
+            Some("declines to count"),
+        ),
+        (
+            "a value this check cannot read",
+            "      matrix:\n        rust: [1.7, 1.8]\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 1.2.3 }}\n",
+            Some("is not a plain && of comparisons"),
+        ),
+        (
+            "too many legs",
+            "      matrix:\n        a: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]\n        b: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]\n        c: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]\n",
+            "ci",
+            "          save-if: ${{ matrix.a == 0 }}\n",
+            Some("more than 4096 legs before exclude, too large to check"),
+        ),
+        (
+            "a text in another case",
+            two_axes,
+            "ci",
+            "          save-if: ${{ matrix.arch == 'AMD64' && matrix.tier == 'smoke' }}\n",
+            None,
+        ),
+        (
+            "the job index beside a matrix value on two axes",
+            two_axes,
+            "ci",
+            "          save-if: ${{ strategy.job-index == 0 && matrix.arch == 'amd64' }}\n",
+            Some("whose leg order this check does not keep"),
+        ),
+        (
+            "an empty text is 0",
+            "      matrix:\n        rust: ['', '1']\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 0 }}\n",
+            None,
+        ),
+        (
+            "a hexadecimal text",
+            "      matrix:\n        rust: ['0x10', '1']\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 16 }}\n",
+            Some("declines to count"),
+        ),
+        (
+            "a pin compared with false",
+            "      matrix:\n        arch: [amd64, arm64, riscv64]\n",
+            "ci",
+            "          save-if: ${{ (matrix.arch == 'amd64') == false }}\n",
+            Some("is not a plain && of comparisons"),
+        ),
+        (
+            "a negated pin",
+            "      matrix:\n        arch: [amd64, arm64, riscv64]\n",
+            "ci",
+            "          save-if: ${{ !(matrix.arch == 'amd64') }}\n",
+            Some("is not a plain && of comparisons"),
+        ),
+        (
+            "an exponent read whole",
+            "      matrix:\n        rust: [100, 200]\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 1.0e2 }}\n",
+            None,
+        ),
+        (
+            "an escaped quote read whole",
+            "      matrix:\n        name: ['O''Brien', 'O']\n",
+            "ci",
+            "          save-if: ${{ matrix.name == 'O''Brien' }}\n",
+            None,
+        ),
+        (
+            "the literal first",
+            two_axes,
+            "ci",
+            "          save-if: ${{ 'amd64' == matrix.arch && matrix.tier == 'smoke' && github.ref != 'x' }}\n",
+            None,
+        ),
+        (
+            "a leg another term rules out, in either order",
+            "      matrix:\n        include:\n          - arch: amd64\n            variant: 1\n          - arch: arm64\n            variant: native\n",
+            "ci",
+            "          save-if: ${{ matrix.variant == 1 && matrix.arch == 'amd64' }}\n",
+            None,
+        ),
+        (
+            "a leg no term rules out, compared with what it cannot compare",
+            "      matrix:\n        include:\n          - arch: amd64\n            variant: 1\n          - arch: arm64\n            variant: native\n",
+            "ci",
+            "          save-if: ${{ matrix.variant == 1 }}\n",
+            Some("cannot compare on the leg"),
+        ),
+        (
+            "a property named in another case",
+            two_axes,
+            "ci-${{ matrix.ARCH }}-${{ Matrix.Tier }}",
+            "          save-if: ${{ MATRIX.Arch == 'amd64' }}\n",
+            None,
+        ),
+        (
+            "a key this check does not render",
+            two_axes,
+            "ci-${{ matrix['arch'] }}-${{ matrix.tier }}",
+            "",
+            Some("which this check does not render for each leg"),
+        ),
+        (
+            "two legs that render one key",
+            "      matrix:\n        include:\n          - a: x-y\n            b: z\n          - a: x\n            b: y-z\n",
+            "ci-${{ matrix.a }}-${{ matrix.b }}",
+            "",
+            Some("every leg of image's matrix saves"),
+        ),
+        (
+            "false as an expression",
+            two_axes,
+            "ci",
+            "          save-if: ${{ false }}\n",
+            Some("no step saves the Rust cache ci"),
+        ),
+        (
+            "true as an expression",
+            two_axes,
+            "ci",
+            "          save-if: ${{ true }}\n",
+            Some("every leg of image's matrix saves"),
+        ),
+        (
+            "|| after the last term",
+            two_axes,
+            "ci-${{ matrix.arch }}",
+            "          save-if: ${{ matrix.tier == 'smoke' && github.ref == 'x' || true }}\n",
+            Some("is not a plain && of comparisons"),
+        ),
+        (
+            "a negation beside the pin",
+            two_axes,
+            "ci-${{ matrix.arch }}",
+            "          save-if: ${{ matrix.tier == 'smoke' && !cancelled() }}\n",
+            Some("is not a plain && of comparisons"),
+        ),
+        (
+            "an expression key that only mentions the index",
+            expression,
+            "ci-${{ strategy.job-index == 0 && 'a' || 'b' }}",
+            "",
+            Some("only strategy.job-index tells its legs apart"),
+        ),
+        (
+            "an expression key that names the index in plain text",
+            expression,
+            "ci-strategy.job-index",
+            "",
+            Some("only strategy.job-index tells its legs apart"),
+        ),
+        (
+            "an expression key with the index and a matrix value",
+            expression,
+            "ci-${{ strategy.job-index }}-${{ matrix.arch }}",
+            "",
+            Some("which this check does not render for a matrix given as an expression"),
+        ),
+        (
+            "an expression key with the index and a step output",
+            expression,
+            "ci-${{ strategy.job-index }}-${{ steps.x.outputs.y }}",
+            "",
+            Some("which this check does not render for a matrix given as an expression"),
+        ),
+        (
+            "an expression across lines",
+            two_axes,
+            "\"ci-${{\\n matrix.arch }}-${{ matrix.tier }}\"",
+            "",
+            None,
+        ),
+        (
+            "a key that renders empty",
+            two_axes,
+            "${{ matrix.missing }}",
+            "          save-if: ${{ matrix.arch == 'amd64' && matrix.tier == 'smoke' }}\n",
+            Some("renders empty on the leg"),
+        ),
+        (
+            "the index beside a matrix value in the key",
+            two_axes,
+            "ci-${{ strategy.job-index }}-${{ matrix.arch }}",
+            "",
+            Some("names strategy.job-index beside a matrix value"),
+        ),
+        (
+            "a static save-if other than true",
+            two_axes,
+            "ci",
+            "          save-if: main-only\n",
+            Some("no step saves the Rust cache ci"),
+        ),
+        (
+            "true in another case",
+            two_axes,
+            "ci",
+            "          save-if: TRUE\n",
+            Some("every leg of image's matrix saves"),
+        ),
+        (
+            "an expression key left open",
+            expression,
+            "ci-${{ strategy.job-index }}-${{ x",
+            "",
+            Some("holds an expression left open"),
+        ),
+        (
+            "a key left open",
+            two_axes,
+            "ci-${{ matrix.arch }}-${{ matrix.tier",
+            "",
+            Some("holds an expression left open"),
+        ),
+        (
+            "an unquoted decimal pins its leg",
+            "      matrix:\n        rust: [1.85, 1.86]\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 1.85 }}\n",
+            None,
+        ),
+        (
+            "an unquoted decimal no leg has",
+            "      matrix:\n        rust: [1.85, 1.86]\n",
+            "ci",
+            "          save-if: ${{ matrix.rust == 1.8 }}\n",
+            Some("selects no leg"),
+        ),
+        (
+            "an expression with the job index in the key",
+            expression,
+            "ci-${{ strategy.job-index }}",
+            "",
+            None,
+        ),
+    ] {
+        let text = job(strategy, shared, save);
+        let problems = strings(&cache_problems(&[("ci", &document(&text))]));
+        match wanted {
+            None => assert_eq!(problems, Vec::<String>::new(), "{what}"),
+            Some(wanted) => {
+                assert_eq!(problems.len(), 1, "{what}: {problems:#?}");
+                assert!(problems[0].contains(wanted), "{what}: {problems:#?}");
+            }
+        }
+    }
 }
 
 const PYTHON: &str = "jobs:
@@ -932,5 +1362,44 @@ fn ci_and_the_warm_up_name_one_exact_python() {
                 &["no job warms up the pre-commit cache; the Python check would pass on nothing"],
             ),
         ],
+    );
+}
+
+/// Writers of different jobs collide when their legs render one key under one prefix-key: a matrix
+/// leg and a plain job alike.
+#[test]
+fn writers_of_different_jobs_collide_by_rendered_key() {
+    let text = |plain: &str, prefix: &str| {
+        format!(
+            "jobs:\n  matrix:\n    strategy:\n      matrix:\n        arch: [amd64, arm64]\n    \
+             steps:\n      - uses: Swatinem/rust-cache@v2\n        with:\n          \
+             shared-key: ci-${{{{ matrix.arch }}}}\n  plain:\n    steps:\n      \
+             - uses: Swatinem/rust-cache@v2\n        with:\n          shared-key: {plain}\n{prefix}"
+        )
+    };
+    let problems = |plain: &str, prefix: &str| {
+        strings(&cache_problems(&[("ci", &document(&text(plain, prefix)))]))
+    };
+    assert_eq!(
+        problems("ci-amd64", ""),
+        ["the Rust cache ci-amd64 has more than one writer: matrix (ci), plain (ci)"]
+    );
+    assert_eq!(problems("ci-riscv64", ""), Vec::<String>::new());
+    assert_eq!(
+        problems("ci-amd64", "          prefix-key: other\n"),
+        Vec::<String>::new()
+    );
+    // A blank prefix-key is rust-cache's default, so the writers still collide.
+    assert_eq!(
+        problems("ci-amd64", "          prefix-key: ' '\n"),
+        ["the Rust cache ci-amd64 has more than one writer: matrix (ci), plain (ci)"]
+    );
+    // A blank shared-key keys each job by itself: two of them share nothing.
+    let blank = "jobs:\n  one:\n    steps:\n      - uses: Swatinem/rust-cache@v2\n        with:\n          \
+                 shared-key: ' '\n  two:\n    steps:\n      - uses: Swatinem/rust-cache@v2\n        \
+                 with:\n          shared-key: ' '\n";
+    assert_eq!(
+        strings(&cache_problems(&[("ci", &document(blank))])),
+        Vec::<String>::new()
     );
 }
