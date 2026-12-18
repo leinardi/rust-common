@@ -88,6 +88,8 @@ repos:
         language: node
         additional_dependencies: ["prettier@3.9.9"]
         files: \.(yml|yaml)$
+        # The workflows under crates/*/tests/testdata are byte copies of the consumers'.
+        exclude: (^|/)testdata/
         args: ["--write"]
   # The Rust workspace. Every command is workspace-wide, so the meta crate is held to the same lints
   # as the library crates, and --locked, so Cargo.lock is what gets tested. clippy takes

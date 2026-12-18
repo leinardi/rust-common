@@ -63,9 +63,10 @@ came from, and the caller walks its own schema over it.
 | `Problem`, `Source`, `Problems` | a path, its source (file and location, file, variable, secret file, missing) and the caller's message; the collector sorts stably by path |
 | `text` | `quote`, `float` and `duration`, how a value is written in a message |
 
-It depends on `serde-saphyr` (`deserialize`) and `granit-parser`, both pinned at `=2.0.0` (under
-2.1 the mixed-case boolean rules change and runhold's granit-built compose scanner would have to
-move with them), `serde_core`, `jiff` (`std`) and `thiserror`.
+It depends on `serde-saphyr` (`deserialize`), pinned at `=2.0.0` (under 2.1 the mixed-case
+boolean rules change), and `granit-parser`, the parser serde-saphyr reads events from, held exactly
+at `=2.2.0` so it moves only by a bump of that pin (runhold's granit-built compose scanner pins
+the same version), `serde_core`, `jiff` (`std`) and `thiserror`.
 
 ### docker-client
 
@@ -180,7 +181,17 @@ shared one first), or its binary goes on checking the copy it was built from.
 
 What stays in a consumer's own meta-tests: swarm-rootless-docker's exact dind image, last-USER,
 single user-rewrite and no-apk rules and its `base.name` label; awtrix-controller's and
-swarm-rootless-docker's `label_arguments_are_supplied`; and every check that runs a tool, such as
+swarm-rootless-docker's `label_arguments_are_supplied`; swarm-rootless-docker's
+`meta/tests/release.rs`, adapted from swarm-scheduler-exporter's for its launcher, which keeps its
+own rules and does not use `release`; beside `release`, bitgauge's toolchain reading
+(`the_toolchains_are_the_ones_that_built_the_binaries`) and runhold's `toolchain_problems` (the
+Rust and Node toolchain hand-over from the build to the tag), `asset_list_problems` (every
+`BINARIES` × `PLATFORMS` binary in the upload, debugging and attestation lists), the
+`scripts/image-test.sh` rule (a privileged job runs only `--tier smoke`, never `--source-build`;
+the scan exempts that script for it), `tag_gate_problems` (the packaging script's look at the
+remote before its push), the checksum order, the reused-image match,
+`a_published_binary_that_cannot_be_trusted_is_refused`, `a_tag_the_build_did_not_see_is_refused`
+and `the_tag_is_made_only_with_a_readable_record`; and every check that runs a tool, such as
 droast.
 
 What upstream tools check instead: Markdown links and fragments are lychee's (a pre-commit hook,
@@ -196,9 +207,10 @@ hook's, from each repository's own `.license-headers.conf`. A pin outside the Ru
 | `image` | `dockerfiles` (tracked or new, `Dockerfile.<name>` included), `syntax_problems` (required or optional), `stage_problems` with a `BasePolicy` (`DhiTagElseDigest`, `DhiOnly`, `TagOnly`) |
 | `toolchain` | `one_value` (one pin read from several files, over `PinSource`s and `PinValue`s), the `PinSource` presets for the Rust release (`rust_channel`, `rust_channel_line`, `rust_version`, `rust_version_line`, `rust_image_tag`, `rust_version_arg`), `rust_release` and `toolchain_targets` (from `rust-toolchain.toml`), `make_value` (make's value of a variable, `export`, `override`, `?=` and `+=` read as make reads them) |
 | `git_pins` | `git_pins` and `root_git_pins` (every dependency on the rust-common git URL, `RUST_COMMON_URL` or the caller's, has a `tag` of the form `vX.Y.Z`, a `version` equal to its `X.Y`, and one tag shared by all; none at all is a problem) |
-| `ci` | `CiGates` (the result job needs every gate job; the pre-commit job skips something, and every hook it skips exists and is run by a job the result job needs); `CiWiring` and `GatedSteps` (a job, or a step of a required job, is skipped only on an explicit decision of gh-composite-actions' `ci-changes`, and `ci-result` accepts only the skips declared); `AuditSplit` (cargo-deny's advisories in the audit job alone); `cache_problems` (one writer per shared Rust cache key, and no ignored `key`); `python_problems` (one exact Python in CI, its inline-comment jobs and the pre-commit warm-up, and in the key of the restored cache); `ChangeRules` (the `ci-changes` rules file: every tracked file has a rule, and none hides a dependency input: cargo-deny's, and those the caller names for another audit) |
+| `ci` | `CiGates` (the result job needs every gate job; the pre-commit job skips something, and every hook it skips exists and is run by a job the result job needs); `CiWiring` and `GatedSteps` (a job, or a step of a required job, is skipped only on an explicit decision of gh-composite-actions' `ci-changes`, and `ci-result` accepts only the skips declared); `AuditSplit` (cargo-deny's advisories in the audit job alone); `cache_problems` (one writer per shared Rust cache key across a matrix as GitHub expands it, a literal matrix told apart by the `shared-key` rendered for each leg or by `save-if` pins, a matrix given as an expression only by `strategy.job-index`, and a literal matrix with one saving leg needing neither; a `save-if` is read only as a plain `&&` of `matrix.<path> == <literal>` and `strategy.job-index == <n>` terms beside terms that read no leg, and anything else that reads a leg, a key it cannot render, a `save-if` that selects no leg, a comparison it cannot evaluate as GitHub would and a matrix of more than 4096 legs are reported; and no ignored `key`); `python_problems` (one exact Python in CI, its inline-comment jobs and the pre-commit warm-up, and in the key of the restored cache); `ChangeRules` (the `ci-changes` rules file: every tracked file has a rule, and none hides a dependency input: cargo-deny's, and those the caller names for another audit) |
 | `boundary` | `check(root, url, exceptions)`: in a consumer's `cargo metadata --locked --all-features`, every crate whose types cross rust-common's API (`TABLE`, active by feature) is one package ID, and no workspace member declares a re-exported one outside an `Exception`; `check_metadata` on parsed output (see [Crates at the boundary](#crates-at-the-boundary)) |
 | `vacuous` | `VacuousFlags` (`core`, `with_rust`): what turns a failing gate into a pass (an `or true`, `continue-on-error`, `if: false`, make's `-` prefix, `--cap-lints`, cargo's `--skip`, `--passWithNoTests`, …) and a clippy run without `-D warnings`, with `AllowedFragment` exceptions that must each be used |
+| `release` | `ReleaseSplit` (the release workflow's build job holds nothing and runs the build command, no privileged job builds, sets up a cache or, unless `publisher_toolchain`, a toolchain, the jobs a `ConditionModel` (`DependabotRoot`, `AfterSkippable`, `OnlyPublisher`) can leave behind a skipped one write their own condition, the publisher requires its gates and downloads only a successful build's attempt, and nothing publishes before the wait for the audit and the tag gate right after it); `script_scan_problems` (the repository scripts a privileged job runs, read through the caller's reader and scanned however deep, one it cannot read refused unless exempt); `Assembly` (the build's record of the binaries' digests and the publisher's assembling step, run as written in a `ScratchRepo`, `dist_problems` on what they assembled, and `plan_problems`, a `release-mode` plan's hand-over in every recovery state on the live workflow) |
 | `yaml` | workflows and the pre-commit configuration as `serde_json::Value`: `action_steps`, `jobs`, `pre_commit_hooks` |
 | `scratch` | `ScratchRepo` (a git-isolated temporary repository, `repo()` a `Repo::scratch`), `ScratchRepo::run` (a script run in it) |
 
