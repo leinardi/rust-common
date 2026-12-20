@@ -424,6 +424,8 @@ fn the_shared_assets_workflow_checks_its_own_list() {
 fn a_secret_is_found_however_it_is_written() {
     for value in [
         "${{ '}}' && toJSON(secrets) }}",
+        "${{ '${{' && toJSON(secrets) }}",
+        "${{ 'it''s }}' }} ${{ toJSON(secrets) }}",
         "${{ SECRETS.X }}",
         "${{ toJSON(Secrets) }}",
         "${{ inputs.x }} ${{ toJSON(secrets) }}",
@@ -437,7 +439,11 @@ fn a_secret_is_found_however_it_is_written() {
             "{value}: {problems:#?}"
         );
     }
-    for value in ["${{ 'no secrets' }}", "${{ inputs.x }} and no secrets"] {
+    for value in [
+        "${{ 'no secrets' }}",
+        "${{ '${{ secrets' }}",
+        "${{ inputs.x }} and no secrets",
+    ] {
         assert!(!super::reads_secrets(value), "{value}");
     }
 }

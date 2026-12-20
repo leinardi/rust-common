@@ -47,6 +47,8 @@ const NEUTRAL_OPTIONS: [&str; 5] = [
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z_]\w*$"));
 /// A variable set for one command, before it.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z_]\w*="));
+/// Cargo itself, as Meson finds it.
+static FINDS_CARGO: LazyLock<Regex> = LazyLock::new(|| regex(r"^find_program\(\s*'cargo'\s*[,)]"));
 
 /// Where a workspace's packages are tested in CI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +132,9 @@ impl CargoTestSplit<'_> {
 /// The packages the `cargo-test` of a `meson.build` tests whole, named with `-p`: none when its
 /// arguments narrow the run, as a job's `cargo test` line, and none for a test inside an `if` or a
 /// `foreach`, which may never be registered. A variable among the arguments must be a list of the same
-/// file, every value of which is a lock or profile option or names the root manifest.
+/// file, every value of which is a lock or profile option or names the root manifest. The test runs
+/// `find_program('cargo')`, or the variable `cargo` the project's root file sets to it, and has no
+/// `workdir`.
 #[must_use]
 pub fn meson_packages(meson_build: &str) -> BTreeSet<String> {
     let code = without_comments(meson_build);
@@ -141,6 +145,13 @@ pub fn meson_packages(meson_build: &str) -> BTreeSet<String> {
         .filter_map(|(_, statement)| call(statement, "test"))
         .find(|arguments| arguments.first().copied().and_then(literal) == Some("cargo-test"))
         .and_then(|arguments| {
+            if !is_cargo(arguments.get(1)?, &statements)
+                || arguments
+                    .iter()
+                    .any(|argument| keyword(argument, "workdir").is_some())
+            {
+                return None;
+            }
             let list = arguments
                 .iter()
                 .find_map(|element| keyword(element, "args"))?;
@@ -151,14 +162,57 @@ pub fn meson_packages(meson_build: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether `program` is cargo: found in place, or the variable `cargo`, which no value the file gives
+/// it makes another program.
+fn is_cargo(program: &str, statements: &[(usize, &str)]) -> bool {
+    FINDS_CARGO.is_match(program)
+        || (program == "cargo"
+            && values(program, statements)
+                .is_some_and(|values| values.iter().all(|value| FINDS_CARGO.is_match(value))))
+}
+
+/// Every value the file assigns to the variable `name`; `None` when it may get one another way, from
+/// `set_variable` or as the variable of a `foreach`.
+fn values<'code>(name: &str, statements: &[(usize, &'code str)]) -> Option<Vec<&'code str>> {
+    let mut values = Vec::new();
+    for (_, statement) in statements {
+        if let Some(arguments) = call(statement, "set_variable") {
+            let target = arguments.first().copied().and_then(literal);
+            if target.is_none_or(|target| target == name) {
+                return None;
+            }
+        }
+        if let Some((names, _)) = statement
+            .strip_prefix("foreach ")
+            .and_then(|head| head.split_once(':'))
+            && names.split(',').any(|variable| variable.trim() == name)
+        {
+            return None;
+        }
+        values.extend(statement.strip_prefix(name).and_then(|rest| {
+            let rest = rest.trim_start();
+            rest.strip_prefix("+=")
+                .or_else(|| {
+                    rest.strip_prefix('=')
+                        .filter(|value| !value.starts_with('='))
+                })
+                .map(str::trim)
+        }));
+    }
+    Some(values)
+}
+
 /// The words of the `cargo` command whose arguments are the Meson list `list`; `None` when one of
-/// them is neither a text nor a variable that changes nothing the test covers.
+/// them is neither a text nor a variable that changes nothing the test covers, or is a variable where
+/// `-p` wants its package.
 fn cargo_words(list: &str, statements: &[(usize, &str)]) -> Option<Vec<String>> {
     let mut words = vec!["cargo".to_owned()];
     for element in list_elements(list)? {
         if let Some(text) = literal(element) {
             words.push(text.to_owned());
-        } else if !is_neutral(element, statements) {
+        } else if matches!(words.last().map(String::as_str), Some("-p" | "--package"))
+            || !is_neutral(element, statements)
+        {
             return None;
         }
     }
@@ -171,17 +225,10 @@ fn is_neutral(name: &str, statements: &[(usize, &str)]) -> bool {
     if !VARIABLE.is_match(name) {
         return false;
     }
-    let mut values = statements.iter().filter_map(|(_, statement)| {
-        let rest = statement.strip_prefix(name)?.trim_start();
-        rest.strip_prefix("+=").or_else(|| {
-            rest.strip_prefix('=')
-                .filter(|value| !value.starts_with('='))
-        })
-    });
-    let Some(first) = values.next() else {
+    let Some(values) = values(name, statements).filter(|values| !values.is_empty()) else {
         return false;
     };
-    [first].into_iter().chain(values).all(|value| {
+    values.into_iter().all(|value| {
         let Some(elements) = list_elements(value) else {
             return false;
         };

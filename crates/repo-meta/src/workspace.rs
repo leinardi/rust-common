@@ -85,15 +85,26 @@ pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
     if root.contains_key("package") && !members.iter().any(|member| member == ".") {
         members.push(".".to_owned());
     }
-    let excluded: Vec<String> = root
-        .get("workspace")
-        .and_then(|workspace| workspace.get("exclude"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter_map(|path| resolved(".", path))
-        .collect();
+    let workspace_paths = |key: &str| -> Vec<String> {
+        root.get("workspace")
+            .and_then(|workspace| workspace.get(key))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|path| resolved(".", path))
+            .collect()
+    };
+    let (written, excluded) = (workspace_paths("members"), workspace_paths("exclude"));
+    // Cargo excludes nothing inside a member the workspace lists.
+    let is_excluded = |directory: &str| {
+        let inside = |paths: &[String]| {
+            paths
+                .iter()
+                .any(|path| path == "." || Path::new(directory).starts_with(path))
+        };
+        inside(&excluded) && !inside(&written)
+    };
     let listed: BTreeSet<String> = members
         .iter()
         .filter_map(|member| resolved(".", member))
@@ -108,12 +119,10 @@ pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
                 )));
             }
             let manifest = read_manifest(repo, &file)?;
-            for path in dependency_paths(&manifest) {
-                if let Some(implicit) = resolved(member, path)
+            for (from, path) in dependency_paths(&manifest, member, &root) {
+                if let Some(implicit) = resolved(from, path)
                     && !listed.contains(&implicit)
-                    && !excluded
-                        .iter()
-                        .any(|excluded| Path::new(&implicit).starts_with(excluded))
+                    && !is_excluded(&implicit)
                 {
                     return Err(Problem::at(
                         file,
@@ -133,8 +142,13 @@ pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
         .collect()
 }
 
-/// The `path` of every dependency in a manifest: of any kind, for a target or for the workspace.
-fn dependency_paths(manifest: &Table) -> Vec<&str> {
+/// The `path` of every dependency in the manifest of `member`, of any kind and for any target, with
+/// the directory it starts from: the root for a dependency the member inherits from the workspace.
+fn dependency_paths<'manifest>(
+    manifest: &'manifest Table,
+    member: &'manifest str,
+    root: &'manifest Table,
+) -> Vec<(&'manifest str, &'manifest str)> {
     const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
     let targets = manifest
         .get("target")
@@ -145,10 +159,15 @@ fn dependency_paths(manifest: &Table) -> Vec<&str> {
     [manifest]
         .into_iter()
         .chain(targets)
-        .chain(manifest.get("workspace").and_then(Value::as_table))
         .flat_map(|table| KINDS.iter().filter_map(|kind| table.get(*kind)?.as_table()))
-        .flat_map(Table::values)
-        .filter_map(|dependency| dependency.get("path")?.as_str())
+        .flatten()
+        .filter_map(|(name, dependency)| {
+            if dependency.get("workspace").and_then(Value::as_bool) == Some(true) {
+                let shared = root.get("workspace")?.get("dependencies")?.get(name)?;
+                return Some((".", shared.get("path")?.as_str()?));
+            }
+            Some((member, dependency.get("path")?.as_str()?))
+        })
         .collect()
 }
 

@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -218,9 +219,9 @@ pub fn screenshot_problems(repo: &Repo, metainfo: &str, directory: &str) -> Vec<
                 format!("names {path}, which git does not have"),
             ));
         } else if !named.contains(&path) {
-            match fs::read(repo.path(&path)) {
-                Ok(bytes) if bytes.starts_with(PNG_MAGIC) => {}
-                Ok(_) => problems.push(Problem::at(&path, "is not a PNG")),
+            match opens_as_png(&repo.path(&path)) {
+                Ok(true) => {}
+                Ok(false) => problems.push(Problem::at(&path, "is not a PNG")),
                 Err(error) => {
                     problems.push(Problem::at(&path, format!("cannot be read: {error}")));
                 }
@@ -240,6 +241,20 @@ pub fn screenshot_problems(repo: &Repo, metainfo: &str, directory: &str) -> Vec<
             .map(|path| Problem::at(path, format!("is in no <screenshot> of {metainfo}"))),
     );
     problems
+}
+
+/// Whether the file at `path` opens with the PNG signature. A symbolic link is no picture: it could
+/// name anything outside the repository.
+fn opens_as_png(path: &Path) -> io::Result<bool> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let mut opening = Vec::new();
+    let length = u64::try_from(PNG_MAGIC.len()).unwrap_or(u64::MAX);
+    fs::File::open(path)?
+        .take(length)
+        .read_to_end(&mut opening)?;
+    Ok(opening == PNG_MAGIC)
 }
 
 fn is_png(path: &str) -> bool {
@@ -297,8 +312,10 @@ fn continued_lines(source: &str) -> Vec<usize> {
     let mut at = 0;
     while let Some(character) = source[at..].chars().next() {
         let rest = &source[at..];
-        let named =
-            source[..at].ends_with(|before: char| before.is_alphanumeric() || before == '_');
+        // `r#r` is an identifier too, so the `"` after it opens an ordinary string.
+        let named = source[..at]
+            .ends_with(|before: char| before.is_alphanumeric() || before == '_')
+            || source[..at].ends_with("r#");
         at += if rest.starts_with("//") {
             rest.find('\n').unwrap_or(rest.len())
         } else if rest.starts_with("/*") {

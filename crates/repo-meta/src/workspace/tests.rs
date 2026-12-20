@@ -218,6 +218,54 @@ fn packages_are_read_from_every_member() {
     assert!(packages(&repo).is_err());
 }
 
+/// What cargo itself says of each manifest pair: an exclusion does not reach into a listed member, and
+/// a workspace dependency makes a member only where a package inherits it.
+#[test]
+fn implicit_members_are_the_ones_cargo_adds() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let repo = Repo::scratch(root);
+    let read = |workspace: &str, app: &str| {
+        write(root, "Cargo.toml", &format!("[workspace]\n{workspace}"));
+        write(
+            root,
+            "app/Cargo.toml",
+            &format!("[package]\nname = \"app\"\n\n[dependencies]\n{app}"),
+        );
+        packages(&repo)
+    };
+    let listed = "members = [\"app\"]\n";
+    let shared = format!("{listed}\n[workspace.dependencies]\nextra = {{ path = \"extra\" }}\n");
+    let implicit = |path: &str| {
+        Err(Problem::at(
+            "app/Cargo.toml",
+            format!("depends on {path}, which Cargo makes a member; list it in members"),
+        ))
+    };
+    for (workspace, app, want) in [
+        (
+            format!("{listed}exclude = [\"app/extra\"]\n"),
+            "extra = { path = \"extra\" }\n",
+            implicit("extra"),
+        ),
+        (
+            "members = [\".\", \"app\"]\nexclude = [\"extra\"]\n\n[package]\nname = \"app\"\n"
+                .to_owned(),
+            "extra = { path = \"../extra\" }\n",
+            implicit("../extra"),
+        ),
+        (
+            format!("{listed}exclude = [\"extra\"]\n"),
+            "extra = { path = \"../extra\" }\n",
+            Ok(["app".to_owned()].into()),
+        ),
+        (shared.clone(), "", Ok(["app".to_owned()].into())),
+        (shared, "extra.workspace = true\n", implicit("extra")),
+    ] {
+        assert_eq!(read(&workspace, app), want, "{workspace}{app}");
+    }
+}
+
 #[test]
 fn a_copied_lint_set_is_the_same() {
     let lints = |text: &str| {

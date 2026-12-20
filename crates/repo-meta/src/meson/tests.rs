@@ -227,6 +227,40 @@ fn only_what_meson_runs_counts() {
     }
 }
 
+/// Another program, or cargo in another directory, tests none of the packages the arguments name.
+#[test]
+fn only_cargo_in_the_build_directory_counts() {
+    let both = members(&["app", "device"]);
+    let altered = |from: &str, to: &str| {
+        let build = MESON.replace(from, to);
+        assert_ne!(build, MESON, "{from:?} is gone");
+        meson_packages(&build)
+    };
+    let test = "'cargo-test',\n    cargo,";
+    for program in [
+        "find_program('cargo')",
+        "find_program('cargo', version: '>= 1.85')",
+    ] {
+        let to = format!("'cargo-test',\n    {program},");
+        assert_eq!(altered(test, &to), both, "{program}");
+    }
+    let found = "cargo = find_program('cargo')\nset_variable('other', 1)\nrun_target(";
+    assert_eq!(altered("run_target(", found), both);
+    for (from, to) in [
+        (test, "'cargo-test',\n    true_program,"),
+        (test, "'cargo-test',\n    find_program('true'),"),
+        (test, "'cargo-test',"),
+        ("run_target(", "cargo = find_program('true')\nrun_target("),
+        (
+            "run_target(",
+            "set_variable('cargo', true_program)\nrun_target(",
+        ),
+        ("timeout: 600", "workdir: meson.current_source_dir()"),
+    ] {
+        assert_eq!(altered(from, to), BTreeSet::new(), "{to:?}");
+    }
+}
+
 /// A variable counts only when every value the file gives it changes nothing the test covers.
 #[test]
 fn a_variable_that_could_narrow_the_test_is_refused() {
@@ -236,6 +270,22 @@ fn a_variable_that_could_narrow_the_test_is_refused() {
         ("['--release']", "extra"),
         ("'Cargo.toml', #", "'meta' / 'Cargo.toml', #"),
         ("'test', cargo_options", "'test', undefined"),
+        (
+            "'test', cargo_options, '-p',",
+            "'test', '-p', cargo_options,",
+        ),
+        (
+            "run_target(",
+            "set_variable('cargo_options', ['--no-run'])\nrun_target(",
+        ),
+        (
+            "run_target(",
+            "set_variable(name, ['--no-run'])\nrun_target(",
+        ),
+        (
+            "if release",
+            "foreach cargo_options : [['--no-run']]\nendforeach\nif release",
+        ),
         ("'test', cargo_options", "'test', cargo_options + ['--lib']"),
     ] {
         let build = MESON.replace(from, to);

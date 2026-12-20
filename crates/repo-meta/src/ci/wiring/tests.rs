@@ -1488,6 +1488,10 @@ fn a_command_that_may_not_run_in_the_checkout_does_not_count() {
             "set -eux\n          for x in; do if true; then :; fi",
         ),
         (
+            "set -eux",
+            "set -eux\n          if false; then echo \"x; fi\"",
+        ),
+        (
             "  sdk:\n",
             "  sdk:\n    defaults:\n      run:\n        working-directory: meta\n",
         ),
@@ -1565,9 +1569,17 @@ fn a_job_runs_the_command_it_stands_in_for() {
             "{to:?}"
         );
     }
-    // The only command of a script, and one of a script piped into another shell.
+    // The only command of a script, one after texts that name shell words, and one of a script piped
+    // into another shell.
     for script in [
         COMMAND.to_owned(),
+        format!(
+            "|
+          set -eux
+          echo \"else if needed\"
+          echo 'x; if it'\\''s so' \"then \\\" if\"
+          {COMMAND}"
+        ),
         format!(
             "|
           mkdir -p target

@@ -424,27 +424,37 @@ fn safety_problems(file: &str, name: &str, job: &Value) -> Vec<Problem> {
 /// Whether `text` reads the `secrets` context: an access to a member, or any mention inside an
 /// expression, outside the expression's own `'texts'`.
 fn reads_secrets(text: &str) -> bool {
-    SECRET.is_match(text)
-        || text
-            .split("${{")
-            .skip(1)
-            .any(|rest| SECRETS.is_match(&expression_code(rest)))
+    if SECRET.is_match(text) {
+        return true;
+    }
+    let mut rest = text;
+    while let Some((_, opened)) = rest.split_once("${{") {
+        let (code, after) = expression_code(opened);
+        if SECRETS.is_match(&code) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
-/// The expression that opens `rest`, up to the `}}` outside its `'texts'`, without those texts.
-fn expression_code(rest: &str) -> String {
+/// The expression that opens `opened`, up to the `}}` outside its `'texts'`, without those texts; and
+/// what follows it, all of `opened` for an expression that never ends.
+fn expression_code(opened: &str) -> (String, &str) {
     let mut code = String::new();
-    for (index, part) in rest.split('\'').enumerate() {
+    let mut at = 0;
+    for (index, part) in opened.split('\'').enumerate() {
         if index % 2 == 1 {
             code.push(' ');
         } else if let Some((last, _)) = part.split_once("}}") {
             code.push_str(last);
-            break;
+            return (code, &opened[at + last.len() + 2..]);
         } else {
             code.push_str(part);
         }
+        at += part.len() + 1;
     }
-    code
+    (code, opened)
 }
 
 /// What is wrong with the pins of a job and its steps; the commit of each gh-reusable-workflows call

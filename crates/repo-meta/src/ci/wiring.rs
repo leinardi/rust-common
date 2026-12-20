@@ -1608,6 +1608,8 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         ))
     });
     static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
+    /// A text, or one escaped character, which opens and closes no block.
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| regex(r#"\\.|'[^']*'|"(?:[^"\\]|\\.)*""#));
     if ["if", "continue-on-error", "working-directory"]
         .iter()
         .any(|key| step.get(key).is_some())
@@ -1629,14 +1631,15 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         if STOP.is_match(line) || (depth == 0 && line.starts_with("exit")) {
             break;
         }
-        depth += OPENS.find_iter(line).count();
+        let code = QUOTED.replace_all(line, "''");
+        depth += OPENS.find_iter(&code).count();
         if depth == 0 {
             if errexit {
                 certain.push(line.to_owned());
             }
             errexit |= ERREXIT.is_match(line);
         }
-        depth = depth.saturating_sub(CLOSES.find_iter(line).count());
+        depth = depth.saturating_sub(CLOSES.find_iter(&code).count());
     }
     certain
 }

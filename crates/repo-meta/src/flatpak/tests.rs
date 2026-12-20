@@ -212,6 +212,19 @@ fn screenshots_are_committed_pngs() {
     scratch.git(&["add", "-A"]);
     assert_eq!(screenshot_problems(&scratch.repo(), METAINFO, SHOTS), []);
 
+    // The same picture through a link is not committed.
+    let (shot, outside) = (
+        scratch.path().join("data/screenshots/main.png"),
+        scratch.path().join("outside.png"),
+    );
+    std::fs::rename(&shot, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &shot).unwrap();
+    scratch.git(&["add", "-A"]);
+    assert_eq!(
+        strings(&screenshot_problems(&scratch.repo(), METAINFO, SHOTS)),
+        ["data/screenshots/main.png: is not a PNG"]
+    );
+
     let url = "https://example.org/main/data/screenshots/main.png";
     for (images, files, want) in [
         (
@@ -268,6 +281,11 @@ fn a_continued_string_is_refused() {
             "src/a.rs:2: a string continued with `\\`, which xgettext extracts with its indentation; keep \
           it on one line"
         ]
+    );
+    let raw_name = "text!(r#r\"one \\\n    two\")\n";
+    assert_eq!(
+        string_continuation_problems(&source("src/a.rs", raw_name)).len(),
+        1
     );
     for clean in [
         "let path = \"C:\\\\\n\";\n",
