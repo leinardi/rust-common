@@ -1492,6 +1492,11 @@ fn a_job_runs_the_command_it_stands_in_for() {
         ("set -eux", "set -eux\n          set +e"),
         ("set -eux", "set -eux\n          if false; then"),
         ("set -eux", "set -eux\n          unused() {"),
+        (
+            "set -eux",
+            "set -eux\n          find . | while read -r f; do",
+        ),
+        ("set -eux", "set -eux\n          true; if false; then"),
         ("set -eux", "set -eux\n          true || exit"),
         ("set -eux", "set -eux\n          false &&"),
         (
@@ -1525,9 +1530,9 @@ fn a_job_runs_the_command_it_stands_in_for() {
           set -eux
           cd checkout
           if [ -z \"$want\" ] || [ \"$have\" != \"$want\" ]; then
-            echo no
+            if true; then echo no
             exit 1
-          fi
+          fi; fi
           {COMMAND}
           make rust-doc
           CHECKS"

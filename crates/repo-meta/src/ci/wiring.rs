@@ -1589,7 +1589,7 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         ))
     });
     static OPENS: LazyLock<Regex> =
-        LazyLock::new(|| regex(r"^(?:if|for|while|until|case|select)\b"));
+        LazyLock::new(|| regex(r"(?:^|[;&|]\s*)(?:if|for|while|until|case|select)\b"));
     static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
     if ["if", "continue-on-error", "working-directory"]
         .iter()
@@ -1612,17 +1612,14 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         if STOP.is_match(line) || (depth == 0 && line.starts_with("exit")) {
             break;
         }
-        let block = OPENS.is_match(line);
-        depth += usize::from(block);
+        depth += OPENS.find_iter(line).count();
         if depth == 0 {
             if errexit {
                 certain.push(line.to_owned());
             }
             errexit |= ERREXIT.is_match(line);
         }
-        if CLOSES.is_match(line) {
-            depth = depth.saturating_sub(1);
-        }
+        depth = depth.saturating_sub(CLOSES.find_iter(line).count());
     }
     certain
 }
