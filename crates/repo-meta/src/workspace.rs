@@ -118,6 +118,11 @@ pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
                     "member {member:?} is a glob; list members explicitly"
                 )));
             }
+            if resolved(".", member).is_none() {
+                return Err(Problem::new(format!(
+                    "member {member:?} is outside the workspace"
+                )));
+            }
             let manifest = read_manifest(repo, &file)?;
             for (from, path) in dependency_paths(&manifest, member, &root) {
                 if let Some(implicit) = resolved(from, path)

@@ -1588,7 +1588,8 @@ fn runs(step: &Value, command: &str) -> bool {
 /// it fails: the only one of its script, or those after a `set -e`, outside every block, up to the
 /// first line that could end the script with success, or excuse or skip what follows. A line continued
 /// with a backslash is one command. A block that is closed again, such as a guard that ends in
-/// `exit 1`, leaves what follows it alone.
+/// `exit 1`, leaves what follows it alone. A here-document counts only when a shell reads it as
+/// its script, from a line that ends with the redirection.
 pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
     static ERREXIT: LazyLock<Regex> =
         LazyLock::new(|| regex(r"^set -[a-z]*e[a-z]*(?: (?:-o )?pipefail)?$"));
@@ -1608,6 +1609,9 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         ))
     });
     static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
+    /// A `set` that turns errexit off, with its quotes removed: `set "+e"` is `set +e`.
+    static SET_OFF: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"\bset\s+(?:\S+\s+)*?(?:\+[a-z]*e[a-z]*|\+o\s+errexit)\b"));
     if ["if", "continue-on-error", "working-directory"]
         .iter()
         .any(|key| step.get(key).is_some())
@@ -1623,7 +1627,10 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
     let mut errexit = false;
     let mut depth = 0_usize;
     for ShellLine { text, code } in &lines {
-        if STOP.is_match(code) || (depth == 0 && code.starts_with("exit")) {
+        if STOP.is_match(code)
+            || SET_OFF.is_match(&text.replace(['\'', '"', '\\'], ""))
+            || (depth == 0 && code.starts_with("exit"))
+        {
             break;
         }
         depth += OPENS.find_iter(code).count();
@@ -1645,17 +1652,20 @@ struct ShellLine {
     code: String,
 }
 
-/// Where a scan of a shell script stands: in a single- or double-quoted text, or in a command
-/// substitution (or a parenthesis inside one), which holds code again.
+/// Where a scan of a shell script stands: in a single- or double-quoted text, in a command
+/// substitution, or in a parenthesis inside one; the last two hold code again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quoting {
     Single,
     Double,
     Substitution,
+    Group,
 }
 
 /// The logical lines of a script that holds no comment or blank line. A text or a command
-/// substitution that goes on in the next line keeps it: what it holds is no command.
+/// substitution that goes on in the next line keeps it: what it holds is no command. The body of a
+/// here-document is no line of the script: it counts only when a shell reads it, from a line that
+/// ends with the redirection, and then as the lines of a script of its own.
 fn shell_lines(script: &str) -> Vec<ShellLine> {
     fn finish(lines: &mut Vec<ShellLine>, text: &mut String, code: &mut String) {
         let line = ShellLine {
@@ -1671,51 +1681,73 @@ fn shell_lines(script: &str) -> Vec<ShellLine> {
     let mut lines = Vec::new();
     let (mut text, mut code) = (String::new(), String::new());
     let mut stack: Vec<Quoting> = Vec::new();
-    let mut chars = script.chars().peekable();
+    let mut chars = script.char_indices().peekable();
     let mut previous = '\n';
-    while let Some(ch) = chars.next() {
+    while let Some((at, ch)) = chars.next() {
         let top = stack.last().copied();
         if stack.is_empty() && ch == '\n' {
+            let body_start = at + 1;
+            let line = (text.trim().to_owned(), code.trim().to_owned());
             finish(&mut lines, &mut text, &mut code);
+            if let Some(delimiter) = heredoc_delimiter(&line.0, &line.1) {
+                let (body, skipped) = heredoc(&script[body_start..], &delimiter, &line.1);
+                lines.extend(body);
+                while chars
+                    .next_if(|&(next, _)| next < body_start + skipped)
+                    .is_some()
+                {}
+            }
             previous = ch;
             continue;
         }
         text.push(ch);
         let quoted = !stack.is_empty();
+        let mut after = ch;
         match (top, ch) {
             (Some(Quoting::Single), '\'')
             | (Some(Quoting::Double), '"')
-            | (Some(Quoting::Substitution), ')') => {
+            | (Some(Quoting::Group), ')') => {
                 stack.pop();
             }
+            // A substitution goes on as part of the word around it; a group ends a word.
+            (Some(Quoting::Substitution), ')') => {
+                stack.pop();
+                after = 'a';
+            }
             (Some(Quoting::Single), _) => {}
-            (None | Some(Quoting::Substitution), '#')
+            (None | Some(Quoting::Substitution | Quoting::Group), '#')
                 if previous.is_whitespace() || ";&|()".contains(previous) =>
             {
-                while let Some(next) = chars.next_if(|&next| next != '\n') {
+                while let Some((_, next)) = chars.next_if(|&(_, next)| next != '\n') {
                     text.push(next);
                 }
                 previous = ch;
                 continue;
             }
             (_, '\\') => {
-                if let Some(next) = chars.next() {
+                if let Some((_, next)) = chars.next() {
                     text.push(next);
                 }
                 if !quoted {
                     code.push_str("''");
                 }
-                previous = '\\';
+                previous = 'a';
                 continue;
             }
-            (None | Some(Quoting::Substitution), '\'') => stack.push(Quoting::Single),
-            (None | Some(Quoting::Substitution), '"') => stack.push(Quoting::Double),
-            (_, '$') if chars.peek() == Some(&'(') => {
+            (None | Some(Quoting::Substitution | Quoting::Group), '\'') => {
+                stack.push(Quoting::Single);
+            }
+            (None | Some(Quoting::Substitution | Quoting::Group), '"') => {
+                stack.push(Quoting::Double);
+            }
+            (_, '$') if chars.peek().is_some_and(|&(_, next)| next == '(') => {
                 text.push('(');
                 chars.next();
                 stack.push(Quoting::Substitution);
+                // A word starts again inside.
+                after = '(';
             }
-            (Some(Quoting::Substitution), '(') => stack.push(Quoting::Substitution),
+            (Some(Quoting::Substitution | Quoting::Group), '(') => stack.push(Quoting::Group),
             _ => {}
         }
         if !quoted && !stack.is_empty() {
@@ -1723,10 +1755,54 @@ fn shell_lines(script: &str) -> Vec<ShellLine> {
         } else if !quoted {
             code.push(ch);
         }
-        previous = ch;
+        previous = after;
     }
     finish(&mut lines, &mut text, &mut code);
     lines
+}
+
+/// The lines of a here-document at the start of `rest`, closed by `delimiter` and opened by a line
+/// whose code is `opener`: none unless a shell reads it as its script. Also the length of the body
+/// and its closing line, which the script skips.
+fn heredoc(rest: &str, delimiter: &str, opener: &str) -> (Vec<ShellLine>, usize) {
+    let body: Vec<&str> = rest
+        .lines()
+        .take_while(|line| line.trim() != delimiter)
+        .collect();
+    let skipped = rest
+        .lines()
+        .take(body.len() + 1)
+        .map(|line| line.len() + 1)
+        .sum();
+    let lines = if reads_as_script(opener) {
+        shell_lines(&body.join("\n"))
+    } else {
+        Vec::new()
+    };
+    (lines, skipped)
+}
+
+/// The delimiter of the here-document a line opens, from its text (`text`) where its code
+/// (`code`) has a redirection: `<<WORD`, `<<-WORD`, `<<'WORD'` or `<<"WORD"`, not a `<<<` string.
+fn heredoc_delimiter(text: &str, code: &str) -> Option<String> {
+    static REDIRECTION: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|[^<])<<-?\s*(?:''|\S)"));
+    static DELIMITER: LazyLock<Regex> =
+        LazyLock::new(|| regex(r#"(?:^|[^<])<<-?\s*(?:'([^']*)'|"([^"]*)"|\\?([\w.-]+))"#));
+    if !REDIRECTION.is_match(code) {
+        return None;
+    }
+    let found = DELIMITER.captures(text)?;
+    (1..=3)
+        .find_map(|group| found.get(group))
+        .map(|word| word.as_str().to_owned())
+}
+
+/// Whether the line that opens a here-document (`code`) hands it to a shell as its script, with
+/// nothing after the redirection that could change or excuse its result.
+fn reads_as_script(code: &str) -> bool {
+    static SHELL: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|[\s=/])(?:ba|da|z)?sh(?:\s|$)"));
+    static LAST: LazyLock<Regex> = LazyLock::new(|| regex(r"<<-?\s*\S+$"));
+    SHELL.is_match(code) && LAST.is_match(code) && !code.starts_with('!')
 }
 
 /// Whether a step only prints: every line of its script is one `echo` of a quoted text that

@@ -216,6 +216,18 @@ fn packages_are_read_from_every_member() {
         "[workspace]\nmembers = [\"crates/*\"]\n",
     );
     assert!(packages(&repo).is_err());
+    // A member outside the workspace is refused before its manifest is read.
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"../outside\"]\n",
+    );
+    assert_eq!(
+        packages(&repo),
+        Err(Problem::new(
+            r#"member "../outside" is outside the workspace"#
+        ))
+    );
 }
 
 /// What cargo itself says of each manifest pair: an exclusion does not reach into a listed member, and

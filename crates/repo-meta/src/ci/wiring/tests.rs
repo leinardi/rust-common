@@ -1562,6 +1562,13 @@ fn a_job_runs_the_command_it_stands_in_for() {
         ("set -eux", "if false; then\n          set -eux"),
         ("set -eux", "set -eux\n          echo \\"),
         ("set -eux", "set -eux\n          return # a note"),
+        ("set -eux", "set -eux\n          set \"+e\""),
+        ("set -eux", "set -eux\n          set '+e'"),
+        (
+            "set -eux",
+            "set -eux\n          echo $(printf x)#literal; exit 0",
+        ),
+        ("set -eux", "set -eux\n          cat >notes <<'EOF'"),
         (" -D warnings", " -D warnings || true"),
     ] {
         let altered = JOBS.replace(from, to);
@@ -1572,8 +1579,23 @@ fn a_job_runs_the_command_it_stands_in_for() {
             "{to:?}"
         );
     }
-    // The only command of a script, one after texts that name shell words, and one of a script piped
-    // into another shell.
+    assert_eq!(
+        strings(&command_problems("ci", &document(JOBS), &[])),
+        ["ci: no command to look for; the check would pass on nothing"]
+    );
+}
+
+/// The only command of a script, one after texts that name shell words, and one of a script piped
+/// into another shell.
+#[test]
+fn a_command_is_found_past_texts_and_substitutions() {
+    let check = |text: &str| {
+        strings(&command_problems(
+            "ci",
+            &document(text),
+            &[("sdk", COMMAND)],
+        ))
+    };
     for script in [
         COMMAND.to_owned(),
         format!(
@@ -1595,6 +1617,12 @@ fn a_job_runs_the_command_it_stands_in_for() {
           version=$(printf '%s' \"a
           b\")
           echo \"done\"
+          value=\"$(# don't read this as a text
+          printf x
+          )\"
+          cat >notes <<'EOF'
+          it's only data: exit 0
+          EOF
           {COMMAND}"
         ),
         format!(
@@ -1616,8 +1644,39 @@ fn a_job_runs_the_command_it_stands_in_for() {
         let text = format!("jobs:\n  sdk:\n    steps:\n      - run: {script}\n");
         assert_eq!(check(&text), Vec::<String>::new(), "{script}");
     }
-    assert_eq!(
-        strings(&command_problems("ci", &document(JOBS), &[])),
-        ["ci: no command to look for; the check would pass on nothing"]
-    );
+}
+
+/// A here-document that no shell reads, or whose shell's failure is excused, runs nothing.
+#[test]
+fn a_here_document_runs_only_when_a_shell_reads_it() {
+    let check = |text: &str| {
+        strings(&command_problems(
+            "ci",
+            &document(text),
+            &[("sdk", COMMAND)],
+        ))
+    };
+    for script in [
+        format!(
+            "|
+          set -eux
+          cat >notes <<EOF
+          {COMMAND}
+          EOF"
+        ),
+        format!(
+            "|
+          flatpak run --command=bash org.gnome.Sdk -s <<'CHECKS' || true
+          set -eux
+          {COMMAND}
+          CHECKS"
+        ),
+    ] {
+        let text = format!("jobs:\n  sdk:\n    steps:\n      - run: {script}\n");
+        assert_eq!(
+            check(&text),
+            [format!("ci: sdk does not run {COMMAND} unconditionally")],
+            "{script}"
+        );
+    }
 }
