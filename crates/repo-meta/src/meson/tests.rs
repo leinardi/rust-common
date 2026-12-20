@@ -40,7 +40,16 @@ const CI: &str = "jobs:
           cargo test --locked -p meta
 ";
 
-const MESON: &str = "run_target(
+const MESON: &str = "cargo_options = [
+    '--manifest-path',
+    meson.project_source_root() / 'Cargo.toml', # '--no-run'
+    '--locked',
+]
+if release
+    cargo_options += ['--release']
+endif
+
+run_target(
     'cargo-clippy',
     command: [cargo, 'clippy', '-p', 'unrelated'],
 )
@@ -103,6 +112,16 @@ fn the_split_covers_the_members() {
             disabled,
         ),
         ("  flatpak:\n", "  other:\n", disabled),
+        (
+            "  meta:\n",
+            "  meta:\n    defaults:\n      run:\n        working-directory: x\n",
+            narrowed,
+        ),
+        (
+            "jobs:\n",
+            "defaults:\n  run:\n    working-directory: x\njobs:\n",
+            narrowed,
+        ),
         ("-p meta", "-p meta --test docs", narrowed),
         ("-p meta", "-p meta -- --skip slow", narrowed),
         ("-p meta", "--manifest-path x/Cargo.toml -p meta", narrowed),
@@ -128,7 +147,7 @@ fn the_split_covers_the_members() {
     assert_eq!(
         problems,
         [
-            "src/meson.build: has no cargo-test naming its packages with -p",
+            "src/meson.build: has no cargo-test, always registered, naming its packages with -p",
             "ci.yaml: no job runs the tests of the workspace member app",
             "ci.yaml: no job runs the tests of the workspace member device",
         ]
@@ -176,5 +195,51 @@ fn only_a_whole_package_counts() {
         "cargo test --lib -p a",
     ] {
         assert_eq!(tested_packages(line), None, "{line:?}");
+    }
+}
+
+/// What Meson ignores, or may never register, tests nothing.
+#[test]
+fn only_what_meson_runs_counts() {
+    let both = members(&["app", "device"]);
+    for (from, to) in [
+        (
+            ", '-p', 'device']",
+            ", # '-p', 'ghost']\n        '-p', 'device']",
+        ),
+        ("'app', '-p'", "'app', '-p', # it's a comment\n        "),
+        ("    timeout: 600,\n)", "    timeout: 600)"),
+        ("'cargo-test',\n    cargo,", "'cargo-test', cargo,"),
+    ] {
+        let build = MESON.replace(from, to);
+        assert_ne!(build, MESON, "{from:?} is gone");
+        assert_eq!(meson_packages(&build), both, "{to:?}");
+    }
+    for block in ["if false", "foreach x : []"] {
+        let end = if block.starts_with("if") {
+            "endif"
+        } else {
+            "endforeach"
+        };
+        let build = format!("{block}\n{MESON}\n{end}\n");
+        assert_eq!(meson_packages(&build), BTreeSet::new(), "{block}");
+        assert_eq!(meson_packages(&format!("{block}\n{end}\n{MESON}")), both);
+    }
+}
+
+/// A variable counts only when every value the file gives it changes nothing the test covers.
+#[test]
+fn a_variable_that_could_narrow_the_test_is_refused() {
+    for (from, to) in [
+        ("'--locked',", "'--locked', '--no-run',"),
+        ("['--release']", "['--lib']"),
+        ("['--release']", "extra"),
+        ("'Cargo.toml', #", "'meta' / 'Cargo.toml', #"),
+        ("'test', cargo_options", "'test', undefined"),
+        ("'test', cargo_options", "'test', cargo_options + ['--lib']"),
+    ] {
+        let build = MESON.replace(from, to);
+        assert_ne!(build, MESON, "{from:?} is gone");
+        assert_eq!(meson_packages(&build), BTreeSet::new(), "{to:?}");
     }
 }

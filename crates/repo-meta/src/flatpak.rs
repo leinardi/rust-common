@@ -27,19 +27,21 @@ use std::sync::LazyLock;
 use regex::Regex;
 use toml::{Table, Value};
 
+use crate::meson::{call, keyword, literal, statements, without_comments};
 use crate::{Problem, Repo, regex};
 
 /// The version of a build no release has versioned yet; it has no `<release>`.
 pub const UNRELEASED: &str = "0.0.0";
 
-/// The arguments of the `project()` call that opens a `meson.build`.
-static PROJECT: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?s)\A\s*(?:#[^\n]*\n\s*)*project\((.*?)\n\)"));
-static PROJECT_VERSION: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?m)^\s*version:\s*'([^']*)',?\s*$"));
 /// A `<release>` start tag, whatever the order of its attributes.
 static RELEASE: LazyLock<Regex> = LazyLock::new(|| regex(r"<release\s[^>]*>"));
-static VERSION_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| regex(r#"\sversion="([^"]*)""#));
+static VERSION_ATTRIBUTE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"\sversion\s*=\s*(?:"([^"]*)"|'([^']*)')"#));
+/// The opening of a raw string, up to its quote, after what is no part of an identifier.
+static RAW_STRING: LazyLock<Regex> = LazyLock::new(|| regex(r#"^[bc]?r(#*)""#));
+/// A character or a byte, quotes included, which a lifetime is not.
+static CHARACTER: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^'(?:\\(?:[^xu]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\})|[^'\\])'"));
 static XML_COMMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?s)<!--.*?-->"));
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| regex(r"(?s)<image\b[^>]*>\s*(.*?)\s*</image>"));
 
@@ -143,14 +145,15 @@ fn lock_version(lock: Source<'_>, package: &str) -> Result<String, Problem> {
 }
 
 fn meson_version(meson: Source<'_>) -> Result<String, Problem> {
-    let project = PROJECT
-        .captures(meson.content)
-        .and_then(|found| found.get(1))
+    let code = without_comments(meson.content);
+    let project = statements(&code)
+        .first()
+        .and_then(|(_, statement)| call(statement, "project"))
         .ok_or_else(|| Problem::at(meson.file, "does not open with a project() call"))?;
-    let versions: Vec<&str> = PROJECT_VERSION
-        .captures_iter(project.as_str())
-        .filter_map(|found| found.get(1))
-        .map(|version| version.as_str())
+    let versions: Vec<&str> = project
+        .iter()
+        .filter_map(|argument| keyword(argument, "version"))
+        .filter_map(literal)
         .collect();
     one(&versions).ok_or_else(|| {
         Problem::at(
@@ -172,9 +175,9 @@ fn one(versions: &[&str]) -> Option<String> {
 pub fn newest_release(metainfo: &str) -> Option<String> {
     let markup = XML_COMMENT.replace_all(metainfo, "");
     let tag = RELEASE.find(&markup)?;
-    VERSION_ATTRIBUTE
-        .captures(tag.as_str())
-        .map(|version| version[1].to_owned())
+    let found = VERSION_ATTRIBUTE.captures(tag.as_str())?;
+    let version = found.get(1).or_else(|| found.get(2))?;
+    Some(version.as_str().to_owned())
 }
 
 /// The PNG signature.
@@ -259,8 +262,8 @@ fn path_in(url: &str, directory: &str) -> Option<String> {
     (inside && is_png(name)).then(|| format!("{directory}/{name}"))
 }
 
-/// Every line of the Rust `sources` (path and text) that ends in a string continuation, and no Rust
-/// source at all. `xgettext` reads Rust as C, which keeps the indentation after a `\` at the end of a
+/// Every line of the Rust `sources` (path and text) that ends in a string continuation, which a raw
+/// string and a comment have none of, and no Rust source at all. `xgettext` reads Rust as C, which keeps the indentation after a `\` at the end of a
 /// line where Rust drops it, so the extracted message never matches the one the application looks
 /// up. Pass every source that may hold a translatable string, listed in `POTFILES.in` or not: a file
 /// that gains its first one is then already clean.
@@ -277,24 +280,89 @@ pub fn string_continuation_problems(sources: &[(String, String)]) -> Vec<Problem
     }
     rust.into_iter()
         .flat_map(|(path, text)| {
-            text.lines()
-                .enumerate()
-                .filter(|(_, line)| continues(line.trim_end()))
-                .map(move |(index, _)| {
-                    Problem::at(
-                        format!("{path}:{}", index + 1),
-                        "a string continued with `\\`, which xgettext extracts with its \
-                         indentation; keep it on one line",
-                    )
-                })
+            continued_lines(text).into_iter().map(move |line| {
+                Problem::at(
+                    format!("{path}:{line}"),
+                    "a string continued with `\\`, which xgettext extracts with its \
+                     indentation; keep it on one line",
+                )
+            })
         })
         .collect()
 }
 
-/// Whether `line` ends in one `\`, not an escaped `\\`.
-fn continues(line: &str) -> bool {
-    let trailing = line.len() - line.trim_end_matches('\\').len();
-    trailing % 2 == 1
+/// The numbers of the lines of a Rust source that end in the `\` of a string continuation.
+fn continued_lines(source: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    while let Some(character) = source[at..].chars().next() {
+        let rest = &source[at..];
+        let named =
+            source[..at].ends_with(|before: char| before.is_alphanumeric() || before == '_');
+        at += if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if rest.starts_with("/*") {
+            block_comment_end(rest)
+        } else if let Some(raw) = RAW_STRING.captures(rest).filter(|_| !named) {
+            let close = format!("\"{}", &raw[1]);
+            let open = raw[0].len();
+            rest[open..]
+                .find(&close)
+                .map_or(rest.len(), |end| open + end + close.len())
+        } else if character == '"' {
+            let (end, continued) = string_end(rest);
+            lines.extend(
+                continued
+                    .into_iter()
+                    .map(|offset| source[..at + offset].matches('\n').count() + 1),
+            );
+            end
+        } else {
+            CHARACTER
+                .find(rest)
+                .map_or(character.len_utf8(), |found| found.len())
+        };
+    }
+    lines
+}
+
+/// Where the block comment that opens `text` ends; comments nest.
+fn block_comment_end(text: &str) -> usize {
+    let mut depth = 0_usize;
+    let mut at = 0;
+    while let Some(character) = text[at..].chars().next() {
+        if text[at..].starts_with("/*") {
+            depth += 1;
+            at += 2;
+        } else if text[at..].starts_with("*/") {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at += character.len_utf8();
+        }
+    }
+    text.len()
+}
+
+/// Where the string that opens `text` ends, and where each of its continuations is.
+fn string_end(text: &str) -> (usize, Vec<usize>) {
+    let mut continued = Vec::new();
+    let mut characters = text.char_indices().skip(1);
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '"' => return (index + 1, continued),
+            '\\' => {
+                if let Some((_, '\n' | '\r')) = characters.next() {
+                    continued.push(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    (text.len(), continued)
 }
 
 #[cfg(test)]

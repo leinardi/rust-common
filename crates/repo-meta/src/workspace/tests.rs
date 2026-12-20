@@ -175,6 +175,36 @@ fn packages_are_read_from_every_member() {
         packages(&repo).unwrap().into_iter().collect::<Vec<_>>(),
         ["app", "device"]
     );
+    // Cargo adds the root's own package and the path dependencies to the listed members.
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"lib\"]\nexclude = [\"apart\"]\n\n[package]\nname = \"app\"\n\n\
+         [dependencies]\ndevice = { path = \"./lib\" }\nelsewhere = { path = \"../x\" }\n\
+         apart = { path = \"apart/y\" }\n",
+    );
+    assert_eq!(
+        packages(&repo).unwrap().into_iter().collect::<Vec<_>>(),
+        ["app", "device"]
+    );
+    for table in [
+        "[dependencies]",
+        "[dev-dependencies]",
+        "[target.'cfg(unix)'.build-dependencies]",
+    ] {
+        write(
+            root,
+            "lib/Cargo.toml",
+            &format!(
+                "[package]\nname = \"device\"\n\n{table}\nextra = {{ path = \"../extra\" }}\n"
+            ),
+        );
+        assert_eq!(
+            strings(&[packages(&repo).unwrap_err()]),
+            ["lib/Cargo.toml: depends on ../extra, which Cargo makes a member; list it in members"],
+            "{table}"
+        );
+    }
     write(root, "lib/Cargo.toml", "[lib]\n");
     assert_eq!(
         packages(&repo),

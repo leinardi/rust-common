@@ -84,6 +84,31 @@ fn one_version_is_accepted() {
     ] {
         assert_eq!(at(version, releases), Vec::<String>::new(), "{version}");
     }
+    for (build, info) in [
+        (
+            "project('app', 'rust', version: '1.0.0')\n".to_owned(),
+            metainfo(&["1.0.0"]),
+        ),
+        (
+            "project('app', # version: '2.0.0'\n  version : '1.0.0', default_options: ['x=1'])\n"
+                .to_owned(),
+            metainfo(&["1.0.0"]),
+        ),
+        (
+            meson("1.0.0"),
+            "<releases><release version='1.0.0'/></releases>".to_owned(),
+        ),
+        (
+            meson("1.0.0"),
+            "<releases><release version = \"1.0.0\"/></releases>".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            problems(&manifest("1.0.0"), &lock("1.0.0"), &build, &info),
+            Vec::<String>::new(),
+            "{build}{info}"
+        );
+    }
     let reordered = "<releases>\n<release date=\"2026-11-02\" version=\"1.0.0\">\n</releases>\n";
     assert_eq!(
         problems(
@@ -108,6 +133,15 @@ fn a_version_that_differs_is_refused() {
         (
             problems(&toml, &locked, &meson("1.0.0"), &released),
             "meson.build: the version is 1.0.0, but Cargo.toml says 1.0.1",
+        ),
+        (
+            problems(
+                &manifest("0.0.0"),
+                &lock("0.0.0"),
+                &meson("0.0.0"),
+                "<release version='0.0.0'/>",
+            ),
+            "app.metainfo.xml: has a <release> for 0.0.0, the version of no release",
         ),
         (
             at("1.0.1", &["1.0.0", "1.0.1"]),
@@ -226,7 +260,23 @@ fn a_continued_string_is_refused() {
           it on one line"
         ]
     );
-    for clean in ["let path = \"C:\\\\\n\";\n", "gettext(\"one\")\n"] {
+    let quoted =
+        "let (quote, byte) = ('\"', b'\\'');\nlet x: &'static str = \"one \\\n    two\";\n";
+    assert_eq!(
+        strings(&string_continuation_problems(&source("src/a.rs", quoted))),
+        [
+            "src/a.rs:2: a string continued with `\\`, which xgettext extracts with its indentation; keep \
+          it on one line"
+        ]
+    );
+    for clean in [
+        "let path = \"C:\\\\\n\";\n",
+        "gettext(\"one\")\n",
+        "let script = r#\"echo \"one\" \\\n    two\"#;\n",
+        "let script = br\"echo one \\\n    two\";\n",
+        "// a \"path \\\nlet x = 1;\n",
+        "/* a /* nested */ \"one \\\n two\" */\n",
+    ] {
         assert_eq!(string_continuation_problems(&source("src/a.rs", clean)), []);
     }
     assert_eq!(

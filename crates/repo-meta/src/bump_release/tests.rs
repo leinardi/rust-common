@@ -14,7 +14,7 @@
 //! The release callers' checks on a whole pair of workflows: they pass as they are, and each
 //! alteration is refused for its own reason.
 
-use super::{BumpRelease, JobRule, ReleaseAssets};
+use super::{BumpRelease, JobRule, ReleaseAssets, plain};
 use crate::strings;
 use crate::yaml::parse;
 
@@ -327,6 +327,12 @@ fn assets(workflow: &str) -> Vec<String> {
 #[test]
 fn the_merged_assets_are_checked() {
     assert_eq!(assets(MERGE), Vec::<String>::new());
+    let quoted = MERGE.replace(
+        "payload.tar app-x86_64.flatpak",
+        "'payload.tar' \"app-x86_64.flatpak\"",
+    );
+    assert_ne!(quoted, MERGE);
+    assert_eq!(assets(&quoted), Vec::<String>::new());
     let unchecked = "publish.yaml: assets does not check merged for payload.tar app-x86_64.flatpak";
     for (from, to, want) in [
         (
@@ -340,6 +346,16 @@ fn the_merged_assets_are_checked() {
             unchecked,
         ),
         ("payload.tar app", "app", unchecked),
+        (
+            "          path: merged\n",
+            "          path: merged\n          run-id: 1\n",
+            unchecked,
+        ),
+        (
+            "          path: merged\n",
+            "          path: merged\n          repository: other/app\n",
+            unchecked,
+        ),
         (
             "          name: merged\n          path",
             "          name: other\n          path",
@@ -400,5 +416,41 @@ fn the_shared_assets_workflow_checks_its_own_list() {
     assert_eq!(
         assets(&CALL.replace("flatpak-release-assets", "other")),
         ["publish.yaml: assets always merges no artifact"]
+    );
+}
+
+/// The context counts in any case, and wherever an expression really ends.
+#[test]
+fn a_secret_is_found_however_it_is_written() {
+    for value in [
+        "${{ '}}' && toJSON(secrets) }}",
+        "${{ SECRETS.X }}",
+        "${{ toJSON(Secrets) }}",
+        "${{ inputs.x }} ${{ toJSON(secrets) }}",
+    ] {
+        let step = "      - run: scripts/release-policy.sh\n";
+        let altered = BUMP.replace(step, &format!("{step}        env:\n          X: {value}\n"));
+        assert_ne!(altered, BUMP);
+        let problems = check(&altered, PUBLISH);
+        assert!(
+            problems.contains(&"release.yaml: policy reaches a secret".to_owned()),
+            "{value}: {problems:#?}"
+        );
+    }
+    for value in ["${{ 'no secrets' }}", "${{ inputs.x }} and no secrets"] {
+        assert!(!super::reads_secrets(value), "{value}");
+    }
+}
+
+/// The spaces of a text are part of it; those between words are not.
+#[test]
+fn a_condition_keeps_the_spaces_of_its_texts() {
+    assert_eq!(
+        plain("${{ inputs.note  ==\n 'release  ready' }}"),
+        "inputs.note == 'release  ready'"
+    );
+    assert_eq!(
+        plain("inputs.note == 'it''s  here'  && x"),
+        "inputs.note == 'it''s  here' && x"
     );
 }

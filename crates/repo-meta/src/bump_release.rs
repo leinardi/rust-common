@@ -26,7 +26,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::yaml::{Value, scalar_text};
+use crate::yaml::{Value, one_spaced, scalar_text};
 use crate::{Problem, regex};
 
 /// The reusable workflows every project calls, which must be at one commit.
@@ -40,10 +40,9 @@ static PINNED: LazyLock<Regex> =
 const ASSETS_WORKFLOW: &str = "flatpak-release-assets.yaml";
 /// The artifact it leaves.
 const ASSETS_ARTIFACT: &str = "release-assets";
-/// A read of the `secrets` context: an access to a member, or any mention inside an expression, whose
-/// texts may hold a single `}`.
-static SECRET: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\bsecrets\s*[.\[]|\$\{\{(?:[^}]|\}[^}])*?\bsecrets\b"));
+/// The `secrets` context, whose name Actions reads in any case, and an access to a member of it.
+static SECRETS: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\bsecrets\b"));
+static SECRET: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\bsecrets\s*[.\[]"));
 
 /// What one job of a release workflow must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,7 +105,7 @@ impl BumpRelease<'_> {
             if *file == self.publish {
                 problems.extend(self.push_problems(file, workflow));
             }
-            if SECRET.is_match(&strings_of(workflow.get("env").unwrap_or(&Value::Null))) {
+            if reads_secrets(&strings_of(workflow.get("env").unwrap_or(&Value::Null))) {
                 problems.push(Problem::at(*file, "gives every job a secret"));
             }
             for (name, job) in jobs(workflow) {
@@ -360,11 +359,17 @@ impl ReleaseAssets<'_> {
             .iter()
             .skip_while(|step| {
                 !(uses(step, "actions/download-artifact")
-                    && input(step, "name").as_ref() == Some(&merged))
+                    && input(step, "name").as_ref() == Some(&merged)
+                    // Either fetches the artifact of another run.
+                    && input(step, "run-id").is_none()
+                    && input(step, "repository").is_none())
             })
             .filter_map(|step| step.get("run")?.as_str())
             .any(|script| {
-                let words: BTreeSet<&str> = script.split_whitespace().collect();
+                let words: BTreeSet<&str> = script
+                    .split(|end: char| end.is_whitespace() || ";&|()<>".contains(end))
+                    .map(|word| word.trim_matches(['\'', '"']))
+                    .collect();
                 self.assets.iter().all(|asset| words.contains(asset))
             });
         if !checked {
@@ -401,7 +406,7 @@ fn dispatch_problem(file: &str, workflow: &Value) -> Option<Problem> {
 fn safety_problems(file: &str, name: &str, job: &Value) -> Vec<Problem> {
     let at = |message: &str| Problem::at(file, format!("{name} {message}"));
     let mut problems = Vec::new();
-    if job.get("secrets").is_some() || SECRET.is_match(&strings_of(job)) {
+    if job.get("secrets").is_some() || reads_secrets(&strings_of(job)) {
         problems.push(at("reaches a secret"));
     }
     if job.get("environment").is_some() {
@@ -414,6 +419,32 @@ fn safety_problems(file: &str, name: &str, job: &Value) -> Vec<Problem> {
         problems.push(at("has no timeout-minutes"));
     }
     problems
+}
+
+/// Whether `text` reads the `secrets` context: an access to a member, or any mention inside an
+/// expression, outside the expression's own `'texts'`.
+fn reads_secrets(text: &str) -> bool {
+    SECRET.is_match(text)
+        || text
+            .split("${{")
+            .skip(1)
+            .any(|rest| SECRETS.is_match(&expression_code(rest)))
+}
+
+/// The expression that opens `rest`, up to the `}}` outside its `'texts'`, without those texts.
+fn expression_code(rest: &str) -> String {
+    let mut code = String::new();
+    for (index, part) in rest.split('\'').enumerate() {
+        if index % 2 == 1 {
+            code.push(' ');
+        } else if let Some((last, _)) = part.split_once("}}") {
+            code.push_str(last);
+            break;
+        } else {
+            code.push_str(part);
+        }
+    }
+    code
 }
 
 /// What is wrong with the pins of a job and its steps; the commit of each gh-reusable-workflows call
@@ -488,15 +519,14 @@ fn strings_of(node: &Value) -> String {
     }
 }
 
-/// A condition without its `${{ }}`, with single spaces.
+/// A condition without its `${{ }}`, with single spaces outside its texts.
 fn plain(condition: &str) -> String {
     let text = condition.trim();
-    text.strip_prefix("${{")
+    let code = text
+        .strip_prefix("${{")
         .and_then(|rest| rest.strip_suffix("}}"))
-        .unwrap_or(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .unwrap_or(text);
+    one_spaced(code)
 }
 
 fn list(names: &BTreeSet<String>) -> String {

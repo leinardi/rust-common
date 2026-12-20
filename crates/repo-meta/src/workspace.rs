@@ -21,6 +21,7 @@
 //! member and the expected member list).
 
 use std::collections::BTreeSet;
+use std::path::{Component, Path};
 
 use toml::{Table, Value};
 
@@ -74,9 +75,30 @@ pub fn members(root: &Table) -> Result<Vec<String>, Problem> {
 ///
 /// # Errors
 ///
-/// The members cannot be listed, one is a glob, or its manifest cannot be read or names no package.
+/// The members cannot be listed, one is a glob, or its manifest cannot be read or names no package; or
+/// a member depends by path on a package of the repository that is neither listed nor excluded, which
+/// Cargo makes a member on its own.
 pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
-    members(&read_manifest(repo, "Cargo.toml")?)?
+    let root = read_manifest(repo, "Cargo.toml")?;
+    let mut members = members(&root)?;
+    // Cargo counts the root's own package, listed or not.
+    if root.contains_key("package") && !members.iter().any(|member| member == ".") {
+        members.push(".".to_owned());
+    }
+    let excluded: Vec<String> = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("exclude"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|path| resolved(".", path))
+        .collect();
+    let listed: BTreeSet<String> = members
+        .iter()
+        .filter_map(|member| resolved(".", member))
+        .collect();
+    members
         .iter()
         .map(|member| {
             let file = member_manifest(member);
@@ -85,7 +107,23 @@ pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
                     "member {member:?} is a glob; list members explicitly"
                 )));
             }
-            read_manifest(repo, &file)?
+            let manifest = read_manifest(repo, &file)?;
+            for path in dependency_paths(&manifest) {
+                if let Some(implicit) = resolved(member, path)
+                    && !listed.contains(&implicit)
+                    && !excluded
+                        .iter()
+                        .any(|excluded| Path::new(&implicit).starts_with(excluded))
+                {
+                    return Err(Problem::at(
+                        file,
+                        format!(
+                            "depends on {path}, which Cargo makes a member; list it in members"
+                        ),
+                    ));
+                }
+            }
+            manifest
                 .get("package")
                 .and_then(|package| package.get("name"))
                 .and_then(Value::as_str)
@@ -93,6 +131,46 @@ pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
                 .ok_or_else(|| Problem::at(file, "names no package"))
         })
         .collect()
+}
+
+/// The `path` of every dependency in a manifest: of any kind, for a target or for the workspace.
+fn dependency_paths(manifest: &Table) -> Vec<&str> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let targets = manifest
+        .get("target")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flat_map(Table::values)
+        .filter_map(Value::as_table);
+    [manifest]
+        .into_iter()
+        .chain(targets)
+        .chain(manifest.get("workspace").and_then(Value::as_table))
+        .flat_map(|table| KINDS.iter().filter_map(|kind| table.get(*kind)?.as_table()))
+        .flat_map(Table::values)
+        .filter_map(|dependency| dependency.get("path")?.as_str())
+        .collect()
+}
+
+/// The directory `path` names from the directory `from` of the repository, `.` for its root; `None`
+/// when it is outside.
+fn resolved(from: &str, path: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in Path::new(from).join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => parts.push(name.to_str()?.to_owned()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    })
 }
 
 /// What differs between the `[workspace.lints]` of two root manifests, `root` and `copy` (each a file

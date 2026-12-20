@@ -25,22 +25,26 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::ci::certain_commands;
+use crate::ci::{certain_commands, runs_elsewhere};
 use crate::yaml::{Value, jobs, scalar_text};
 use crate::{Problem, regex};
 
 /// The action that builds a Flatpak and, with `run-tests: true`, runs its modules' tests.
 const FLATPAK_BUILDER: &str = "flatpak/flatpak-github-actions/flatpak-builder";
 
-/// The `test('cargo-test', ...)` call of a `meson.build`, up to its closing parenthesis.
-static CARGO_TEST: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?ms)^[ \t]*test\(\s*'cargo-test',(.*?)\n[ \t]*\)"));
-/// A comment of a `meson.build`, on a line of its own.
-static COMMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^[ \t]*#.*$"));
-/// The `args:` list of a Meson call.
-static ARGUMENTS: LazyLock<Regex> = LazyLock::new(|| regex(r"(?s)\bargs:\s*\[(.*?)\]"));
-/// A string of a Meson list.
-static MESON_STRING: LazyLock<Regex> = LazyLock::new(|| regex(r"'([^']*)'"));
+/// The root manifest, as a `meson.build` names it.
+const ROOT_MANIFEST: &str = "meson.project_source_root()/'Cargo.toml'";
+/// The options of `cargo test` that choose neither the packages nor the tests.
+const NEUTRAL_OPTIONS: [&str; 5] = [
+    "--locked",
+    "--offline",
+    "--frozen",
+    "--all-features",
+    "--release",
+];
+
+/// A Meson variable.
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z_]\w*$"));
 /// A variable set for one command, before it.
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"^[A-Za-z_]\w*="));
 
@@ -86,7 +90,7 @@ impl CargoTestSplit<'_> {
                 if packages.is_empty() {
                     problems.push(Problem::at(
                         build,
-                        "has no cargo-test naming its packages with -p",
+                        "has no cargo-test, always registered, naming its packages with -p",
                     ));
                 }
                 tested.extend(packages);
@@ -124,25 +128,195 @@ impl CargoTestSplit<'_> {
 }
 
 /// The packages the `cargo-test` of a `meson.build` tests whole, named with `-p`: none when its
-/// arguments narrow the run, as a job's `cargo test` line. A comment does not count, nor does an
-/// argument held in a variable, which Meson files use for the lock and target options.
+/// arguments narrow the run, as a job's `cargo test` line, and none for a test inside an `if` or a
+/// `foreach`, which may never be registered. A variable among the arguments must be a list of the same
+/// file, every value of which is a lock or profile option or names the root manifest.
 #[must_use]
 pub fn meson_packages(meson_build: &str) -> BTreeSet<String> {
-    let code = COMMENT.replace_all(meson_build, "");
-    CARGO_TEST
-        .captures(&code)
-        .and_then(|call| {
-            let arguments = ARGUMENTS.captures(call.get(1)?.as_str())?;
-            let words: Vec<&str> = MESON_STRING
-                .captures_iter(arguments.get(1)?.as_str())
-                .filter_map(|word| word.get(1))
-                .map(|word| word.as_str())
-                .collect();
-            tested_packages(&format!("cargo {}", words.join(" ")))
+    let code = without_comments(meson_build);
+    let statements = statements(&code);
+    statements
+        .iter()
+        .filter(|(depth, _)| *depth == 0)
+        .filter_map(|(_, statement)| call(statement, "test"))
+        .find(|arguments| arguments.first().copied().and_then(literal) == Some("cargo-test"))
+        .and_then(|arguments| {
+            let list = arguments
+                .iter()
+                .find_map(|element| keyword(element, "args"))?;
+            tested_packages(&cargo_words(list, &statements)?.join(" "))
         })
         .unwrap_or_default()
         .into_iter()
         .collect()
+}
+
+/// The words of the `cargo` command whose arguments are the Meson list `list`; `None` when one of
+/// them is neither a text nor a variable that changes nothing the test covers.
+fn cargo_words(list: &str, statements: &[(usize, &str)]) -> Option<Vec<String>> {
+    let mut words = vec!["cargo".to_owned()];
+    for element in list_elements(list)? {
+        if let Some(text) = literal(element) {
+            words.push(text.to_owned());
+        } else if !is_neutral(element, statements) {
+            return None;
+        }
+    }
+    Some(words)
+}
+
+/// Whether the variable `name` holds only options that leave the packages and the tests alone, in
+/// every assignment of the file.
+fn is_neutral(name: &str, statements: &[(usize, &str)]) -> bool {
+    if !VARIABLE.is_match(name) {
+        return false;
+    }
+    let mut values = statements.iter().filter_map(|(_, statement)| {
+        let rest = statement.strip_prefix(name)?.trim_start();
+        rest.strip_prefix("+=").or_else(|| {
+            rest.strip_prefix('=')
+                .filter(|value| !value.starts_with('='))
+        })
+    });
+    let Some(first) = values.next() else {
+        return false;
+    };
+    [first].into_iter().chain(values).all(|value| {
+        let Some(elements) = list_elements(value) else {
+            return false;
+        };
+        let mut elements = elements.into_iter();
+        while let Some(element) = elements.next() {
+            let neutral = match literal(element) {
+                Some("--manifest-path") => elements.next().is_some_and(|path| {
+                    path.split_whitespace().collect::<String>() == ROOT_MANIFEST
+                }),
+                Some(option) => NEUTRAL_OPTIONS.contains(&option),
+                None => false,
+            };
+            if !neutral {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// Where the Meson string that opens `text` ends: `'one line'`, with its escapes, or `'''several'''`.
+fn string_end(text: &str) -> usize {
+    if let Some(body) = text.strip_prefix("'''") {
+        return body.find("'''").map_or(text.len(), |end| end + 6);
+    }
+    let mut escaped = false;
+    for (index, character) in text.char_indices().skip(1) {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '\'' => return index + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// A `meson.build` without its comments; a `#` inside a string is none.
+pub(crate) fn without_comments(text: &str) -> String {
+    let mut code = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['\'', '#']) {
+        code.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = if rest.starts_with('#') {
+            rest.find('\n').unwrap_or(rest.len())
+        } else {
+            let end = string_end(rest);
+            code.push_str(&rest[..end]);
+            end
+        };
+        rest = &rest[end..];
+    }
+    code + rest
+}
+
+/// `code` cut at every `separator` outside its strings and brackets, trimmed, without the empty
+/// parts.
+fn split_outside(code: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let (mut start, mut at) = (0, 0);
+    while let Some(character) = code[at..].chars().next() {
+        match character {
+            '\'' => {
+                at += string_end(&code[at..]);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if character == separator && depth == 0 => {
+                parts.push(&code[start..at]);
+                start = at + character.len_utf8();
+            }
+            _ => {}
+        }
+        at += character.len_utf8();
+    }
+    parts.push(&code[start..]);
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// The statements of a `meson.build` without comments, each with the number of `if` and `foreach`
+/// blocks around it.
+pub(crate) fn statements(code: &str) -> Vec<(usize, &str)> {
+    let mut depth = 0_usize;
+    split_outside(code, '\n')
+        .into_iter()
+        .map(|statement| {
+            let word = statement
+                .split(|end: char| !end.is_alphanumeric() && end != '_')
+                .next()
+                .unwrap_or_default();
+            if matches!(word, "endif" | "endforeach") {
+                depth = depth.saturating_sub(1);
+            }
+            let around = depth;
+            if matches!(word, "if" | "foreach") {
+                depth += 1;
+            }
+            (around, statement)
+        })
+        .collect()
+}
+
+/// The arguments of `statement` when it is a call of `function`.
+pub(crate) fn call<'code>(statement: &'code str, function: &str) -> Option<Vec<&'code str>> {
+    let arguments = statement
+        .strip_prefix(function)?
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    Some(split_outside(arguments, ','))
+}
+
+/// The value of `argument` when it is the keyword argument `name`.
+pub(crate) fn keyword<'code>(argument: &'code str, name: &str) -> Option<&'code str> {
+    let value = argument.strip_prefix(name)?.trim_start();
+    value.strip_prefix(':').map(str::trim)
+}
+
+/// The text of a Meson expression that is one plain string.
+pub(crate) fn literal(expression: &str) -> Option<&str> {
+    let text = expression.strip_prefix('\'')?.strip_suffix('\'')?;
+    (!text.contains(['\'', '\\'])).then_some(text)
+}
+
+/// The elements of a Meson expression that is one list.
+fn list_elements(expression: &str) -> Option<Vec<&str>> {
+    let inside = expression.trim().strip_prefix('[')?.strip_suffix(']')?;
+    Some(split_outside(inside, ','))
 }
 
 /// Whether `job` always builds a Flatpak with its tests on.
@@ -168,6 +342,10 @@ fn counts(step: &Value) -> bool {
 
 /// The packages the `cargo test` lines of `job`'s steps test whole.
 fn job_packages(workflow: &Value, job: &str) -> BTreeSet<String> {
+    let written = workflow.get("jobs").and_then(|jobs| jobs.get(job));
+    if written.is_some_and(|job| runs_elsewhere(workflow, job)) {
+        return BTreeSet::new();
+    }
     jobs(workflow).get(job).map_or_else(BTreeSet::new, |job| {
         job.steps
             .iter()
@@ -191,7 +369,7 @@ fn tested_packages(line: &str) -> Option<Vec<String>> {
     while let Some(word) = words.next() {
         match word {
             "-p" | "--package" => packages.push(words.next()?.to_owned()),
-            "--locked" | "--offline" | "--frozen" | "--all-features" | "--release" => {}
+            option if NEUTRAL_OPTIONS.contains(&option) => {}
             _ => packages.push(word.strip_prefix("--package=")?.to_owned()),
         }
     }

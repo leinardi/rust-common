@@ -28,11 +28,11 @@ mod wiring;
 use std::collections::BTreeMap;
 
 pub use rules::{ChangeRules, Output};
-pub(crate) use wiring::certain_commands;
 pub use wiring::{
     AuditSplit, CiWiring, GatedSteps, JobSkip, SkipWhen, cache_problems, command_problems,
     fetch_problems, python_problems,
 };
+pub(crate) use wiring::{certain_commands, runs_elsewhere};
 
 use crate::Problem;
 use crate::yaml::{Job, Value};

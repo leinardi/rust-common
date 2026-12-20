@@ -37,7 +37,7 @@ use regex::Regex;
 use super::CiGates;
 use super::rules::Output;
 use crate::toolchain::{PinValue, one_value};
-use crate::yaml::{Value, jobs, scalar_text};
+use crate::yaml::{Value, jobs, one_spaced, scalar_text};
 use crate::{Problem, regex};
 
 /// The action that decides what a change can affect.
@@ -512,9 +512,10 @@ pub fn command_problems(file: &str, workflow: &Value, commands: &[(&str, &str)])
         .iter()
         .filter(|(name, command)| {
             !job(workflow, name).is_some_and(|job| {
-                steps(job)
-                    .iter()
-                    .any(|step| certain_commands(step).iter().any(|line| line == command))
+                !runs_elsewhere(workflow, job)
+                    && steps(job)
+                        .iter()
+                        .any(|step| certain_commands(step).iter().any(|line| line == command))
             })
         })
         .map(|(name, command)| {
@@ -546,7 +547,9 @@ pub fn fetch_problems(
         )];
     }
     let place = |command: &str| {
-        job(workflow, name).and_then(|job| steps(job).iter().position(|step| runs(step, command)))
+        job(workflow, name)
+            .filter(|job| !runs_elsewhere(workflow, job))
+            .and_then(|job| steps(job).iter().position(|step| runs(step, command)))
     };
     let Some(offline) = place("make rust-deny-offline") else {
         return vec![Problem::at(
@@ -1530,15 +1533,10 @@ fn grouped(condition: &str) -> String {
     }
 }
 
-/// The `if:` of a job or a step, without its `${{ }}` and with single spaces.
+/// The `if:` of a job or a step, without its `${{ }}` and with single spaces outside its texts.
 fn condition(node: &Value) -> Option<String> {
     let written = scalar_text(node.get("if")?);
-    Some(
-        expression(&written)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(one_spaced(expression(&written)))
 }
 
 /// The expression in `${{ }}`, or the text as it is.
@@ -1557,7 +1555,18 @@ fn commands(step: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Whether a step runs `command` whenever its job runs, and fails the job when it fails. The command
+/// Whether the scripts of a job run in another directory than the checkout's root, by its
+/// `defaults: run:` or the workflow's: a command there may read another workspace.
+pub(crate) fn runs_elsewhere(workflow: &Value, job: &Value) -> bool {
+    [workflow, job].iter().any(|node| {
+        node.get("defaults")
+            .and_then(|defaults| defaults.get("run"))
+            .is_some_and(|run| run.get("working-directory").is_some())
+    })
+}
+
+/// Whether a step runs `command` in the checkout whenever its job runs, and fails the job when it
+/// fails. The command
 /// is the whole script, but for comments and the shell's options before it: as one line of a longer
 /// one it could sit under a shell condition, or before a line that hides its failure, which even
 /// `set` does in a shell without `-e`.
@@ -1569,7 +1578,10 @@ fn runs(step: &Value, command: &str) -> bool {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .skip_while(|line| OPTIONS.is_match(line))
         .collect();
-    lines == [command] && step.get("if").is_none() && step.get("continue-on-error").is_none()
+    lines == [command]
+        && ["if", "continue-on-error", "working-directory"]
+            .iter()
+            .all(|key| step.get(key).is_none())
 }
 
 /// The commands a step surely runs, in the checkout, whenever its job runs, each failing the job when
@@ -1585,11 +1597,16 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
     static STOP: LazyLock<Regex> = LazyLock::new(|| {
         regex(concat!(
             r"\b(?:exit|return)(?:\s+0\b|\s*(?:$|[;}]|&&|\|\|)|\s+[^\s\d])|\bexec\b",
-            r"|\bset \+[a-z]*e|\bset \+o errexit|^function\b|^[{(]|[{(]$|(?:&&|\|)$",
+            r"|\bset \+[a-z]*e|\bset \+o errexit|^function\b|^[\w-]+\s*\(\)",
+            r"|^[{(]|[{(]$|(?:&&|\|)$",
         ))
     });
-    static OPENS: LazyLock<Regex> =
-        LazyLock::new(|| regex(r"(?:^|[;&|]\s*)(?:if|for|while|until|case|select)\b"));
+    static OPENS: LazyLock<Regex> = LazyLock::new(|| {
+        regex(concat!(
+            r"(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)(?:!\s+)?",
+            r"(?:if|for|while|until|case|select)\b",
+        ))
+    });
     static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
     if ["if", "continue-on-error", "working-directory"]
         .iter()

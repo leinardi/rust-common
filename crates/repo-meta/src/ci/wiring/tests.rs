@@ -1440,6 +1440,15 @@ fn every_workspace_is_fetched_before_the_offline_check() {
         assert_ne!(altered, DENY);
         assert_eq!(check(&altered, &both), [want]);
     }
+    let first = "      - run: cargo fetch --locked\n";
+    let elsewhere = DENY.replace(first, &format!("{first}        working-directory: meta\n"));
+    assert_ne!(elsewhere, DENY);
+    assert_eq!(
+        check(&elsewhere, &both),
+        [
+            "ci: deny does not run cargo fetch --locked unconditionally before make rust-deny-offline"
+        ]
+    );
     let split = AuditSplit {
         offline_job: "deny",
         ..AUDIT
@@ -1456,16 +1465,53 @@ fn every_workspace_is_fetched_before_the_offline_check() {
     );
 }
 
-#[test]
-fn a_job_runs_the_command_it_stands_in_for() {
-    const JOBS: &str = "jobs:
+const JOBS: &str = "jobs:
   sdk:
     steps:
       - run: |
           set -eux
           cargo clippy --workspace -- -D warnings
 ";
-    const COMMAND: &str = "cargo clippy --workspace -- -D warnings";
+const COMMAND: &str = "cargo clippy --workspace -- -D warnings";
+
+/// A block or a function that swallows the command, and a directory set for every step.
+#[test]
+fn a_command_that_may_not_run_in_the_checkout_does_not_count() {
+    for (from, to) in [
+        ("set -eux", "set -eux\n          unused() { :"),
+        (
+            "set -eux",
+            "set -eux\n          if false; then if true; then :; fi",
+        ),
+        (
+            "set -eux",
+            "set -eux\n          for x in; do if true; then :; fi",
+        ),
+        (
+            "  sdk:\n",
+            "  sdk:\n    defaults:\n      run:\n        working-directory: meta\n",
+        ),
+        (
+            "jobs:\n",
+            "defaults:\n  run:\n    working-directory: meta\njobs:\n",
+        ),
+    ] {
+        let altered = JOBS.replace(from, to);
+        assert_ne!(altered, JOBS, "{from:?} is gone");
+        assert_eq!(
+            strings(&command_problems(
+                "ci",
+                &document(&altered),
+                &[("sdk", COMMAND)]
+            )),
+            [format!("ci: sdk does not run {COMMAND} unconditionally")],
+            "{to:?}"
+        );
+    }
+}
+
+#[test]
+fn a_job_runs_the_command_it_stands_in_for() {
     let check = |text: &str| {
         strings(&command_problems(
             "ci",
