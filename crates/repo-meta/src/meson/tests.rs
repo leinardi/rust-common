@@ -256,6 +256,7 @@ fn only_cargo_in_the_build_directory_counts() {
             "set_variable('cargo', true_program)\nrun_target(",
         ),
         ("timeout: 600", "workdir: meson.current_source_dir()"),
+        ("timeout: 600", "kwargs: {'workdir': '/tmp'}"),
     ] {
         assert_eq!(altered(from, to), BTreeSet::new(), "{to:?}");
     }

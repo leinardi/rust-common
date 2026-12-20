@@ -134,7 +134,7 @@ impl CargoTestSplit<'_> {
 /// `foreach`, which may never be registered. A variable among the arguments must be a list of the same
 /// file, every value of which is a lock or profile option or names the root manifest. The test runs
 /// `find_program('cargo')`, or the variable `cargo` the project's root file sets to it, and has no
-/// `workdir`.
+/// `workdir`, nor `kwargs`, which could hold one.
 #[must_use]
 pub fn meson_packages(meson_build: &str) -> BTreeSet<String> {
     let code = without_comments(meson_build);
@@ -146,9 +146,11 @@ pub fn meson_packages(meson_build: &str) -> BTreeSet<String> {
         .find(|arguments| arguments.first().copied().and_then(literal) == Some("cargo-test"))
         .and_then(|arguments| {
             if !is_cargo(arguments.get(1)?, &statements)
-                || arguments
-                    .iter()
-                    .any(|argument| keyword(argument, "workdir").is_some())
+                || arguments.iter().any(|argument| {
+                    ["workdir", "kwargs"]
+                        .iter()
+                        .any(|name| keyword(argument, name).is_some())
+                })
             {
                 return None;
             }

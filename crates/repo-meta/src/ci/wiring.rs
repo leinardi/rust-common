@@ -1608,8 +1608,9 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         ))
     });
     static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
-    /// A text, or one escaped character, which opens and closes no block.
-    static QUOTED: LazyLock<Regex> = LazyLock::new(|| regex(r#"\\.|'[^']*'|"(?:[^"\\]|\\.)*""#));
+    /// A text, one escaped character or a comment at the end of a line, which open and close no block.
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| regex(r#"\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\s#.*"#));
     if ["if", "continue-on-error", "working-directory"]
         .iter()
         .any(|key| step.get(key).is_some())
@@ -1617,17 +1618,29 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         return Vec::new();
     }
     let script = commands(step).join("\n").replace("\\\n", " ");
-    let lines: Vec<&str> = script
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
+    // A text that goes on in the next line keeps it: what it holds is no command.
+    let mut lines: Vec<String> = Vec::new();
+    let mut quoted = false;
+    for line in script.lines() {
+        if let Some(open) = lines.last_mut().filter(|_| quoted) {
+            open.push('\n');
+            open.push_str(line);
+        } else if line.is_empty() || line.starts_with('#') {
+            continue;
+        } else {
+            lines.push(line.to_owned());
+        }
+        quoted = lines
+            .last()
+            .is_some_and(|line| QUOTED.replace_all(line, "").contains(['\'', '"']));
+    }
     if let [only] = lines.as_slice() {
-        return vec![(*only).to_owned()];
+        return vec![only.clone()];
     }
     let mut certain = Vec::new();
     let mut errexit = false;
     let mut depth = 0_usize;
-    for line in lines {
+    for line in &lines {
         if STOP.is_match(line) || (depth == 0 && line.starts_with("exit")) {
             break;
         }
@@ -1635,7 +1648,7 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         depth += OPENS.find_iter(&code).count();
         if depth == 0 {
             if errexit {
-                certain.push(line.to_owned());
+                certain.push(line.clone());
             }
             errexit |= ERREXIT.is_match(line);
         }

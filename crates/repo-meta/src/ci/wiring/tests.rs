@@ -1491,6 +1491,8 @@ fn a_command_that_may_not_run_in_the_checkout_does_not_count() {
             "set -eux",
             "set -eux\n          if false; then echo \"x; fi\"",
         ),
+        ("set -eux", "set -eux\n          echo \"Run this:"),
+        ("set -eux", "set -eux\n          echo 'Run \"this\":"),
         (
             "  sdk:\n",
             "  sdk:\n    defaults:\n      run:\n        working-directory: meta\n",
@@ -1577,7 +1579,10 @@ fn a_job_runs_the_command_it_stands_in_for() {
             "|
           set -eux
           echo \"else if needed\"
-          echo 'x; if it'\\''s so' \"then \\\" if\"
+          echo 'x; if it'\\''s so' \"then \\\" if\" # don't
+          echo \"Several
+          # lines; if
+          done\"
           {COMMAND}"
         ),
         format!(
