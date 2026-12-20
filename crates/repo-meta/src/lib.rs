@@ -27,19 +27,26 @@
 //! - [`dockerfile`]: the Dockerfile reader and the base-pin rules; [`image`]: the image pins
 //!   (the Dockerfiles a repository holds, the frontend and the base pins).
 //! - [`yaml`]: workflows, actions and the pre-commit configuration.
-//! - [`workspace`]: every member opts into the workspace lints.
+//! - [`workspace`]: every member opts into the workspace lints, and a second workspace has the same
+//!   ones; the packages of a workspace.
 //! - [`toolchain`]: one value per pin across files ([`toolchain::one_value`]), with presets
 //!   for the Rust release in `rust-toolchain.toml`, Cargo's `rust-version` and a Dockerfile, and
-//!   [`toolchain::make_value`].
+//!   [`toolchain::make_value`]; a whole-tree hook runs once per commit.
 //! - [`ci`]: `ci-result` needs every gate, `pre-commit-all` skips only hooks a needed job runs, and
-//!   a job or a step is skipped only on an explicit decision that the change cannot affect it.
+//!   a job or a step is skipped only on an explicit decision that the change cannot affect it; the
+//!   offline dependency check fetches every workspace first.
+//! - [`meson`]: the `cargo-test` of a Meson build and the CI jobs test every workspace member.
+//! - [`flatpak`]: one version across a Flathub application's files, its metainfo's screenshots
+//!   committed, and no translatable string `xgettext` would misread.
 //! - [`git_pins`]: the `tag` and `version` pins of a consumer's dependencies on this workspace's
 //!   git repository agree with the release and with each other.
 //! - [`vacuous`]: no gate carries a flag that makes it pass on nothing.
 //! - [`boundary`]: every crate whose types cross rust-common's public API resolves to one package
 //!   in a consumer's graph, and a re-exported one is not declared beside its re-export.
 //! - [`release`]: the release workflow builds in a job that holds nothing and publishes from one
-//!   that builds nothing, after its last checks, and hands the binaries over by their digests.
+//!   that builds nothing, after its last checks, and hands the binaries over by their digests;
+//!   [`bump_release`]: the workflows of a release made by merging a version bump call the reusable
+//!   ones in order, at one commit, with the inputs agreed.
 //!
 //! The crate needs no network, no Docker and no tool beyond git, except [`boundary::check`] and
 //! [`boundary::metadata`], which run `cargo metadata` (online, so it may fetch a missing
@@ -47,10 +54,13 @@
 //! they call (coreutils and awk; jq for a `release-mode` plan).
 
 pub mod boundary;
+pub mod bump_release;
 pub mod ci;
 pub mod dockerfile;
+pub mod flatpak;
 pub mod git_pins;
 pub mod image;
+pub mod meson;
 mod problem;
 pub mod release;
 mod repo;

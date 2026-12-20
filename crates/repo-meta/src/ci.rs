@@ -15,8 +15,9 @@
 //! annotation is needed by the aggregator job, the one required check, and the pre-commit job
 //! skips only hooks a needed job runs instead ([`CiGates`]).
 //!
-//! [`CiWiring`], [`GatedSteps`], [`AuditSplit`], [`cache_problems`] and [`python_problems`] check how
-//! the jobs a change cannot affect are skipped, and [`ChangeRules`] reads the rules that decide it.
+//! [`CiWiring`], [`GatedSteps`], [`AuditSplit`], [`fetch_problems`], [`cache_problems`] and
+//! [`python_problems`] check how the jobs a change cannot affect are skipped, [`command_problems`] that
+//! a job runs what it stands in for, and [`ChangeRules`] reads the rules that decide the skips.
 //!
 //! Extracted from swarm-device-access/meta/tests/ci_gates.rs at 8b4ab3a3e417 (the gates and the
 //! skips).
@@ -27,8 +28,10 @@ mod wiring;
 use std::collections::BTreeMap;
 
 pub use rules::{ChangeRules, Output};
+pub(crate) use wiring::certain_commands;
 pub use wiring::{
-    AuditSplit, CiWiring, GatedSteps, JobSkip, SkipWhen, cache_problems, python_problems,
+    AuditSplit, CiWiring, GatedSteps, JobSkip, SkipWhen, cache_problems, command_problems,
+    fetch_problems, python_problems,
 };
 
 use crate::Problem;

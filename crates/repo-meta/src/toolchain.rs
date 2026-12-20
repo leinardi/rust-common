@@ -25,6 +25,9 @@
 //!   release, and [`toolchain_targets`] the targets, from `rust-toolchain.toml`.
 //! - [`make_value`]: the value make gives a variable, for a pin a Makefile holds.
 //!
+//! The module also holds [`always_run_problems`]: a pre-commit hook that reads the whole tree runs
+//! once per commit.
+//!
 //! Any other pin (a tool's version, a setup action's input) is a [`PinSource`] with the project's
 //! own pattern.
 //!
@@ -37,6 +40,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::yaml::Value;
 use crate::{Problem, Repo, pattern, regex};
 
 /// One place a pin is written: a file, its content (`None` when it cannot be read), and the
@@ -297,6 +301,67 @@ pub fn make_value(text: &str, variable: &str) -> Option<String> {
         };
     }
     value
+}
+
+/// What is wrong with the hooks of a pre-commit configuration (`file`, its hooks by
+/// [`crate::yaml::pre_commit_hooks`]) that read the whole tree: each of `expected` appears once and
+/// sets `always_run: true`, because a commit that only deletes a file passes it no file; and every
+/// hook that sets it takes no file names and runs at `stage` alone, such as `pre-commit`, because
+/// `always_run` makes a hook eligible at every installed stage, `commit-msg` included. No hook at
+/// all is a problem.
+#[must_use]
+pub fn always_run_problems(
+    file: &str,
+    hooks: &[(String, Value)],
+    stage: &str,
+    expected: &[&str],
+) -> Vec<Problem> {
+    let sets =
+        |hook: &Value, key: &str, want: bool| hook.get(key).and_then(Value::as_bool) == Some(want);
+    if hooks.is_empty() {
+        return vec![Problem::at(
+            file,
+            "has no hook; the check would pass on nothing",
+        )];
+    }
+    let mut problems = Vec::new();
+    for id in expected {
+        let found: Vec<&Value> = hooks
+            .iter()
+            .filter(|(name, _)| name == id)
+            .map(|(_, hook)| hook)
+            .collect();
+        match found.as_slice() {
+            [hook] if sets(hook, "always_run", true) => {}
+            [_] => problems.push(Problem::at(
+                file,
+                format!("{id} does not set always_run: true"),
+            )),
+            _ => problems.push(Problem::at(
+                file,
+                format!("{id} appears {} times, want once", found.len()),
+            )),
+        }
+    }
+    for (id, hook) in hooks
+        .iter()
+        .filter(|(_, hook)| sets(hook, "always_run", true))
+    {
+        if !sets(hook, "pass_filenames", false) {
+            problems.push(Problem::at(
+                file,
+                format!("{id} always runs, but does not set pass_filenames: false"),
+            ));
+        }
+        let stages = hook.get("stages").and_then(Value::as_array);
+        if !stages.is_some_and(|stages| matches!(stages.as_slice(), [one] if one == stage)) {
+            problems.push(Problem::at(
+                file,
+                format!("{id} always runs, but not at the {stage} stage alone"),
+            ));
+        }
+    }
+    problems
 }
 
 #[cfg(test)]

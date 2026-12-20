@@ -14,7 +14,10 @@
 //! The wiring checks on a whole workflow: it passes as it is, and each alteration that would let a
 //! job be skipped or fail unseen is refused for its own reason.
 
-use super::{AuditSplit, CiWiring, GatedSteps, JobSkip, cache_problems, python_problems};
+use super::{
+    AuditSplit, CiWiring, GatedSteps, JobSkip, cache_problems, command_problems, fetch_problems,
+    python_problems,
+};
 use crate::ci::Output;
 use crate::strings;
 use crate::yaml::{Value, parse};
@@ -1401,5 +1404,140 @@ fn writers_of_different_jobs_collide_by_rendered_key() {
     assert_eq!(
         strings(&cache_problems(&[("ci", &document(blank))])),
         Vec::<String>::new()
+    );
+}
+
+/// A deny job that fetches both workspaces passes; without the second fetch, which `AuditSplit`
+/// does not miss, with it after the check, or under a condition, it is refused.
+#[test]
+fn every_workspace_is_fetched_before_the_offline_check() {
+    const DENY: &str = "jobs:
+  deny:
+    steps:
+      - run: cargo fetch --locked
+      - run: cargo fetch --locked --manifest-path meta/Cargo.toml
+      - run: make rust-deny-offline
+  audit:
+    steps:
+      - run: make rust-deny
+";
+    let check = |text: &str, manifests: &[&str]| {
+        strings(&fetch_problems("ci", &document(text), "deny", manifests))
+    };
+    let both = ["Cargo.toml", "meta/Cargo.toml"];
+    assert_eq!(check(DENY, &both), Vec::<String>::new());
+
+    let second = "      - run: cargo fetch --locked --manifest-path meta/Cargo.toml\n";
+    let offline = "      - run: make rust-deny-offline\n";
+    let dropped = DENY.replace(second, "");
+    let want = "ci: deny does not run cargo fetch --locked --manifest-path meta/Cargo.toml \
+                unconditionally before make rust-deny-offline";
+    for altered in [
+        dropped.clone(),
+        DENY.replace(&format!("{second}{offline}"), &format!("{offline}{second}")),
+        DENY.replace(second, &format!("{second}        if: inputs.x\n")),
+    ] {
+        assert_ne!(altered, DENY);
+        assert_eq!(check(&altered, &both), [want]);
+    }
+    let split = AuditSplit {
+        offline_job: "deny",
+        ..AUDIT
+    };
+    assert_eq!(split.problems(&document(&dropped)), []);
+
+    assert_eq!(
+        check(&DENY.replace(offline, ""), &both),
+        ["ci: deny does not run make rust-deny-offline unconditionally"]
+    );
+    assert_eq!(
+        check(DENY, &[]),
+        ["ci: no manifest to fetch; the check would pass on nothing"]
+    );
+}
+
+#[test]
+fn a_job_runs_the_command_it_stands_in_for() {
+    const JOBS: &str = "jobs:
+  sdk:
+    steps:
+      - run: |
+          set -eux
+          cargo clippy --workspace -- -D warnings
+";
+    const COMMAND: &str = "cargo clippy --workspace -- -D warnings";
+    let check = |text: &str| {
+        strings(&command_problems(
+            "ci",
+            &document(text),
+            &[("sdk", COMMAND)],
+        ))
+    };
+    assert_eq!(check(JOBS), Vec::<String>::new());
+    for (from, to) in [
+        (" -D warnings", ""),
+        ("cargo clippy", "echo cargo clippy"),
+        ("  sdk:", "  other:"),
+        ("      - run", "      - if: inputs.x\n        run"),
+        (
+            "      - run",
+            "      - continue-on-error: true\n        run",
+        ),
+        (
+            "      - run",
+            "      - working-directory: meta\n        run",
+        ),
+        ("set -eux", "set -ux"),
+        ("set -eux", "set -eux\n          exit 0"),
+        ("set -eux", "set -eux\n          set +e"),
+        ("set -eux", "set -eux\n          if false; then"),
+        ("set -eux", "set -eux\n          unused() {"),
+        ("set -eux", "set -eux\n          true || exit"),
+        ("set -eux", "set -eux\n          false &&"),
+        (
+            "set -eux",
+            "set -eux\n          if false; then\n          if true; then x; fi",
+        ),
+        (
+            "set -eux",
+            "set -eux\n          if true; then\n            exit 0\n          fi",
+        ),
+        ("set -eux", "if false; then\n          set -eux"),
+        ("set -eux", "set -eux\n          echo \\"),
+        (" -D warnings", " -D warnings || true"),
+    ] {
+        let altered = JOBS.replace(from, to);
+        assert_ne!(altered, JOBS, "{from:?} is gone");
+        assert_eq!(
+            check(&altered),
+            [format!("ci: sdk does not run {COMMAND} unconditionally")],
+            "{to:?}"
+        );
+    }
+    // The only command of a script, and one of a script piped into another shell.
+    for script in [
+        COMMAND.to_owned(),
+        format!(
+            "|
+          mkdir -p target
+          flatpak run --devel \\
+            --command=bash org.gnome.Sdk -s <<'CHECKS'
+          set -eux
+          cd checkout
+          if [ -z \"$want\" ] || [ \"$have\" != \"$want\" ]; then
+            echo no
+            exit 1
+          fi
+          {COMMAND}
+          make rust-doc
+          CHECKS"
+        ),
+    ] {
+        let text = format!("jobs:\n  sdk:\n    steps:\n      - run: {script}\n");
+        assert_eq!(check(&text), Vec::<String>::new(), "{script}");
+    }
+    assert_eq!(
+        strings(&command_problems("ci", &document(JOBS), &[])),
+        ["ci: no command to look for; the check would pass on nothing"]
     );
 }

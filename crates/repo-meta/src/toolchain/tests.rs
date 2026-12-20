@@ -18,8 +18,12 @@
 //! Extracted from swarm-device-access/meta/tests/toolchain.rs at 8b4ab3a3e417 and
 //! bitgauge/meta/tests/toolchain.rs at 600fc3905200.
 
-use super::{PinSource, PinValue, make_value, one_value, rust_release, toolchain_targets};
+use super::{
+    PinSource, PinValue, always_run_problems, make_value, one_value, rust_release,
+    toolchain_targets,
+};
 use crate::strings;
+use crate::yaml::{parse, pre_commit_hooks};
 
 const BG_DOCKERFILE: &str = include_str!("../../tests/testdata/bitgauge.Dockerfile");
 
@@ -216,5 +220,67 @@ fn a_bump_in_one_file_only_is_found() {
         ))
         .len(),
         1
+    );
+}
+
+/// A whole-tree hook that is missing, doubled, passed file names, not always run or eligible at
+/// another stage is refused, whether the caller names it or not.
+#[test]
+fn a_whole_tree_hook_runs_once() {
+    const GOOD: &str = "      - id: links
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+";
+    let check = |hooks: &str, expected: &[&str]| {
+        let text = format!("repos:\n  - repo: local\n    hooks:\n      - id: other\n{hooks}");
+        let hooks = pre_commit_hooks("c", &parse("c", &text).unwrap()).unwrap();
+        strings(&always_run_problems("c", &hooks, "pre-commit", expected))
+    };
+    assert_eq!(check(GOOD, &["links"]), Vec::<String>::new());
+    assert_eq!(
+        check("", &["links"]),
+        ["c: links appears 0 times, want once"]
+    );
+    assert_eq!(
+        check(&GOOD.repeat(2), &["links"]),
+        ["c: links appears 2 times, want once"]
+    );
+    assert_eq!(
+        check(
+            &GOOD.replace("always_run: true", "always_run: false"),
+            &["links"]
+        ),
+        ["c: links does not set always_run: true"]
+    );
+    for expected in [&["links"][..], &[]] {
+        for (from, to, want) in [
+            (
+                "pass_filenames: false",
+                "pass_filenames: true",
+                "c: links always runs, but does not set pass_filenames: false",
+            ),
+            (
+                "[pre-commit]",
+                "[pre-commit, commit-msg]",
+                "c: links always runs, but not at the pre-commit stage alone",
+            ),
+            (
+                "[pre-commit]",
+                "[manual]",
+                "c: links always runs, but not at the pre-commit stage alone",
+            ),
+            (
+                "        stages: [pre-commit]\n",
+                "",
+                "c: links always runs, but not at the pre-commit stage alone",
+            ),
+        ] {
+            assert_eq!(check(&GOOD.replace(from, to), expected), [want]);
+        }
+    }
+    assert_eq!(
+        strings(&always_run_problems("c", &[], "pre-commit", &[])),
+        ["c: has no hook; the check would pass on nothing"]
     );
 }

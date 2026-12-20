@@ -18,7 +18,9 @@
 //!
 //! - [`CiWiring`]: the jobs of a workflow that gates whole jobs.
 //! - [`GatedSteps`]: one required job that always reports and gates its later steps.
-//! - [`AuditSplit`]: cargo-deny offline in the per-change job, the advisories in the audit job.
+//! - [`AuditSplit`]: cargo-deny offline in the per-change job, the advisories in the audit job;
+//!   [`fetch_problems`]: that job fetches every workspace first, where a repository has several.
+//! - [`command_problems`]: a job runs the command it stands in for.
 //! - [`cache_problems`] and [`python_problems`]: the caches those jobs share.
 //!
 //! No check reads an action's version: the pins are Dependabot's to move.
@@ -487,6 +489,87 @@ impl AuditSplit<'_> {
         }
         problems
     }
+}
+
+/// Every one of `commands` (a job and a command) no step of its job runs unconditionally. It holds a
+/// job to the command of the hook it stands in for, beside [`CiGates::skipped_hook_runners`], which
+/// only names the job. No command is a problem.
+///
+/// The command is the whole script of a step with no `if:`, `continue-on-error:` or
+/// `working-directory:`, or one line of a longer one, as in a script piped into an SDK shell: then
+/// after a `set -e`, outside every block, and with no line before it that could end the script with
+/// success or excuse what follows (`exit 0`, `exec`, `set +e`, a function). What a heredoc is piped
+/// into, and a `cd`, are out of this check's sight.
+#[must_use]
+pub fn command_problems(file: &str, workflow: &Value, commands: &[(&str, &str)]) -> Vec<Problem> {
+    if commands.is_empty() {
+        return vec![Problem::at(
+            file,
+            "no command to look for; the check would pass on nothing",
+        )];
+    }
+    commands
+        .iter()
+        .filter(|(name, command)| {
+            !job(workflow, name).is_some_and(|job| {
+                steps(job)
+                    .iter()
+                    .any(|step| certain_commands(step).iter().any(|line| line == command))
+            })
+        })
+        .map(|(name, command)| {
+            Problem::at(
+                file,
+                format!("{name} does not run {command} unconditionally"),
+            )
+        })
+        .collect()
+}
+
+/// Every one of `manifests`, the root manifest of each workspace of the repository, whose locked
+/// dependencies the offline job `name` does not fetch, each in a step of its own, before it runs
+/// `make rust-deny-offline`: `cargo fetch --locked` for `Cargo.toml`, the same with
+/// `--manifest-path <manifest>` for another. [`AuditSplit`] reads the first fetch alone, so a
+/// repository with a second workspace needs both checks: without its fetch, the offline check of that
+/// workspace passes or fails by what the runner's cache holds. No manifest is a problem.
+#[must_use]
+pub fn fetch_problems(
+    file: &str,
+    workflow: &Value,
+    name: &str,
+    manifests: &[&str],
+) -> Vec<Problem> {
+    if manifests.is_empty() {
+        return vec![Problem::at(
+            file,
+            "no manifest to fetch; the check would pass on nothing",
+        )];
+    }
+    let place = |command: &str| {
+        job(workflow, name).and_then(|job| steps(job).iter().position(|step| runs(step, command)))
+    };
+    let Some(offline) = place("make rust-deny-offline") else {
+        return vec![Problem::at(
+            file,
+            format!("{name} does not run make rust-deny-offline unconditionally"),
+        )];
+    };
+    manifests
+        .iter()
+        .map(|manifest| match *manifest {
+            "Cargo.toml" => "cargo fetch --locked".to_owned(),
+            other => format!("cargo fetch --locked --manifest-path {other}"),
+        })
+        .filter(|fetch| place(fetch).is_none_or(|fetched| offline < fetched))
+        .map(|fetch| {
+            Problem::at(
+                file,
+                format!(
+                    "{name} does not run {fetch} unconditionally before make rust-deny-offline"
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Whether a step reads the advisories: the audit's own command, a make target that does, the
@@ -1487,6 +1570,61 @@ fn runs(step: &Value, command: &str) -> bool {
         .skip_while(|line| OPTIONS.is_match(line))
         .collect();
     lines == [command] && step.get("if").is_none() && step.get("continue-on-error").is_none()
+}
+
+/// The commands a step surely runs, in the checkout, whenever its job runs, each failing the job when
+/// it fails: the only one of its script, or those after a `set -e`, outside every block, up to the
+/// first line that could end the script with success, or excuse or skip what follows. A line continued
+/// with a backslash is one command. A block that is closed again, such as a guard that ends in
+/// `exit 1`, leaves what follows it alone.
+pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
+    static ERREXIT: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"^set -[a-z]*e[a-z]*(?: (?:-o )?pipefail)?$"));
+    /// What ends the script with success or lets a failure pass, a function or a group, and a list
+    /// that goes on in the next line.
+    static STOP: LazyLock<Regex> = LazyLock::new(|| {
+        regex(concat!(
+            r"\b(?:exit|return)(?:\s+0\b|\s*(?:$|[;}]|&&|\|\|)|\s+[^\s\d])|\bexec\b",
+            r"|\bset \+[a-z]*e|\bset \+o errexit|^function\b|^[{(]|[{(]$|(?:&&|\|)$",
+        ))
+    });
+    static OPENS: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"^(?:if|for|while|until|case|select)\b"));
+    static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
+    if ["if", "continue-on-error", "working-directory"]
+        .iter()
+        .any(|key| step.get(key).is_some())
+    {
+        return Vec::new();
+    }
+    let script = commands(step).join("\n").replace("\\\n", " ");
+    let lines: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if let [only] = lines.as_slice() {
+        return vec![(*only).to_owned()];
+    }
+    let mut certain = Vec::new();
+    let mut errexit = false;
+    let mut depth = 0_usize;
+    for line in lines {
+        if STOP.is_match(line) || (depth == 0 && line.starts_with("exit")) {
+            break;
+        }
+        let block = OPENS.is_match(line);
+        depth += usize::from(block);
+        if depth == 0 {
+            if errexit {
+                certain.push(line.to_owned());
+            }
+            errexit |= ERREXIT.is_match(line);
+        }
+        if CLOSES.is_match(line) {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    certain
 }
 
 /// Whether a step only prints: every line of its script is one `echo` of a quoted text that

@@ -22,7 +22,9 @@ use std::path::Path;
 
 use toml::Table;
 
-use super::{lint_opt_in, member_opt_in_problems, root_lint_problems};
+use super::{
+    lint_copy_problems, lint_opt_in, member_opt_in_problems, packages, root_lint_problems,
+};
 use crate::{Problem, Repo, strings};
 
 fn write(root: &Path, relative: &str, content: &str) {
@@ -156,4 +158,66 @@ fn roots_and_members_without_the_opt_in_are_refused() {
             [want]
         );
     }
+}
+
+#[test]
+fn packages_are_read_from_every_member() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\".\", \"lib\"]\n\n[package]\nname = \"app\"\n",
+    );
+    write(root, "lib/Cargo.toml", "[package]\nname = \"device\"\n");
+    let repo = Repo::scratch(root);
+    assert_eq!(
+        packages(&repo).unwrap().into_iter().collect::<Vec<_>>(),
+        ["app", "device"]
+    );
+    write(root, "lib/Cargo.toml", "[lib]\n");
+    assert_eq!(
+        packages(&repo),
+        Err(Problem::at("lib/Cargo.toml", "names no package"))
+    );
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    assert!(packages(&repo).is_err());
+}
+
+#[test]
+fn a_copied_lint_set_is_the_same() {
+    let lints = |text: &str| {
+        table(&format!(
+            "[workspace.lints.rust]\nunsafe_code = \"deny\"\n{text}"
+        ))
+    };
+    let root = lints("[workspace.lints.clippy]\nunwrap_used = \"deny\"\n");
+    let check = |copy: &Table| {
+        strings(&lint_copy_problems(
+            ("Cargo.toml", &root),
+            ("meta/Cargo.toml", copy),
+        ))
+    };
+    assert_eq!(check(&root), Vec::<String>::new());
+    let clippy = "meta/Cargo.toml: [workspace.lints.clippy] is not the one of Cargo.toml";
+    let rustdoc = "meta/Cargo.toml: [workspace.lints.rustdoc] is not the one of Cargo.toml";
+    assert_eq!(
+        check(&lints("[workspace.lints.clippy]\nunwrap_used = \"warn\"\n")),
+        [clippy]
+    );
+    assert_eq!(
+        check(&lints("[workspace.lints.rustdoc]\nall = \"deny\"\n")),
+        [clippy, rustdoc]
+    );
+    assert_eq!(
+        strings(&lint_copy_problems(
+            ("Cargo.toml", &table("")),
+            ("meta/Cargo.toml", &root)
+        )),
+        ["Cargo.toml: has no [workspace.lints] to compare"]
+    );
 }

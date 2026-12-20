@@ -20,6 +20,8 @@
 //! functions of the manifests) and `bitgauge/meta/tests/lint_inheritance.rs` at 600fc3905200 (a `.`
 //! member and the expected member list).
 
+use std::collections::BTreeSet;
+
 use toml::{Table, Value};
 
 use crate::{Problem, Repo};
@@ -63,6 +65,62 @@ pub fn members(root: &Table) -> Result<Vec<String>, Problem> {
             member.as_str().map(str::to_owned).ok_or_else(|| {
                 Problem::new(format!("workspace member {member} is not a path string"))
             })
+        })
+        .collect()
+}
+
+/// The package names of the workspace whose root manifest is `repo`'s `Cargo.toml`. A second workspace
+/// of a repository, such as a `meta/` the application's excludes, has its own `Repo` at its directory.
+///
+/// # Errors
+///
+/// The members cannot be listed, one is a glob, or its manifest cannot be read or names no package.
+pub fn packages(repo: &Repo) -> Result<BTreeSet<String>, Problem> {
+    members(&read_manifest(repo, "Cargo.toml")?)?
+        .iter()
+        .map(|member| {
+            let file = member_manifest(member);
+            if member.contains('*') {
+                return Err(Problem::new(format!(
+                    "member {member:?} is a glob; list members explicitly"
+                )));
+            }
+            read_manifest(repo, &file)?
+                .get("package")
+                .and_then(|package| package.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| Problem::at(file, "names no package"))
+        })
+        .collect()
+}
+
+/// What differs between the `[workspace.lints]` of two root manifests, `root` and `copy` (each a file
+/// and its table), a section per problem: for a second workspace, which cannot inherit the first
+/// one's.
+#[must_use]
+pub fn lint_copy_problems(root: (&str, &Table), copy: (&str, &Table)) -> Vec<Problem> {
+    let sections = |manifest: &Table| {
+        manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("lints"))
+            .and_then(Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (ours, theirs) = (sections(root.1), sections(copy.1));
+    if ours.is_empty() {
+        return vec![Problem::at(root.0, "has no [workspace.lints] to compare")];
+    }
+    let names: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
+    names
+        .into_iter()
+        .filter(|name| ours.get(*name) != theirs.get(*name))
+        .map(|name| {
+            Problem::at(
+                copy.0,
+                format!("[workspace.lints.{name}] is not the one of {}", root.0),
+            )
         })
         .collect()
 }
