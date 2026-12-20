@@ -1561,6 +1561,7 @@ fn a_job_runs_the_command_it_stands_in_for() {
         ),
         ("set -eux", "if false; then\n          set -eux"),
         ("set -eux", "set -eux\n          echo \\"),
+        ("set -eux", "set -eux\n          return # a note"),
         (" -D warnings", " -D warnings || true"),
     ] {
         let altered = JOBS.replace(from, to);
@@ -1583,6 +1584,17 @@ fn a_job_runs_the_command_it_stands_in_for() {
           echo \"Several
           # lines; if
           done\"
+          {COMMAND}"
+        ),
+        format!(
+            "|
+          set -eux
+          cargo fetch --locked;# don't
+          echo \"$(echo 'a\"b')\"
+          echo \"Failed to return data\"
+          version=$(printf '%s' \"a
+          b\")
+          echo \"done\"
           {COMMAND}"
         ),
         format!(

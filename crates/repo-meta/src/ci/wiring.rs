@@ -1608,9 +1608,6 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         ))
     });
     static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
-    /// A text, one escaped character or a comment at the end of a line, which open and close no block.
-    static QUOTED: LazyLock<Regex> =
-        LazyLock::new(|| regex(r#"\\.|'[^']*'|"(?:[^"\\]|\\.)*"|\s#.*"#));
     if ["if", "continue-on-error", "working-directory"]
         .iter()
         .any(|key| step.get(key).is_some())
@@ -1618,43 +1615,118 @@ pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
         return Vec::new();
     }
     let script = commands(step).join("\n").replace("\\\n", " ");
-    // A text that goes on in the next line keeps it: what it holds is no command.
-    let mut lines: Vec<String> = Vec::new();
-    let mut quoted = false;
-    for line in script.lines() {
-        if let Some(open) = lines.last_mut().filter(|_| quoted) {
-            open.push('\n');
-            open.push_str(line);
-        } else if line.is_empty() || line.starts_with('#') {
-            continue;
-        } else {
-            lines.push(line.to_owned());
-        }
-        quoted = lines
-            .last()
-            .is_some_and(|line| QUOTED.replace_all(line, "").contains(['\'', '"']));
-    }
+    let lines = shell_lines(&script);
     if let [only] = lines.as_slice() {
-        return vec![only.clone()];
+        return vec![only.text.clone()];
     }
     let mut certain = Vec::new();
     let mut errexit = false;
     let mut depth = 0_usize;
-    for line in &lines {
-        if STOP.is_match(line) || (depth == 0 && line.starts_with("exit")) {
+    for ShellLine { text, code } in &lines {
+        if STOP.is_match(code) || (depth == 0 && code.starts_with("exit")) {
             break;
         }
-        let code = QUOTED.replace_all(line, "''");
-        depth += OPENS.find_iter(&code).count();
+        depth += OPENS.find_iter(code).count();
         if depth == 0 {
             if errexit {
-                certain.push(line.clone());
+                certain.push(text.clone());
             }
-            errexit |= ERREXIT.is_match(line);
+            errexit |= ERREXIT.is_match(code);
         }
-        depth = depth.saturating_sub(CLOSES.find_iter(&code).count());
+        depth = depth.saturating_sub(CLOSES.find_iter(code).count());
     }
     certain
+}
+
+/// One logical line of a shell script: as written, and as code, where every quoted text, command
+/// substitution and escaped character is `''` and the comment is gone.
+struct ShellLine {
+    text: String,
+    code: String,
+}
+
+/// Where a scan of a shell script stands: in a single- or double-quoted text, or in a command
+/// substitution (or a parenthesis inside one), which holds code again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    Single,
+    Double,
+    Substitution,
+}
+
+/// The logical lines of a script that holds no comment or blank line. A text or a command
+/// substitution that goes on in the next line keeps it: what it holds is no command.
+fn shell_lines(script: &str) -> Vec<ShellLine> {
+    fn finish(lines: &mut Vec<ShellLine>, text: &mut String, code: &mut String) {
+        let line = ShellLine {
+            text: text.trim().to_owned(),
+            code: code.trim().to_owned(),
+        };
+        if !line.code.is_empty() {
+            lines.push(line);
+        }
+        text.clear();
+        code.clear();
+    }
+    let mut lines = Vec::new();
+    let (mut text, mut code) = (String::new(), String::new());
+    let mut stack: Vec<Quoting> = Vec::new();
+    let mut chars = script.chars().peekable();
+    let mut previous = '\n';
+    while let Some(ch) = chars.next() {
+        let top = stack.last().copied();
+        if stack.is_empty() && ch == '\n' {
+            finish(&mut lines, &mut text, &mut code);
+            previous = ch;
+            continue;
+        }
+        text.push(ch);
+        let quoted = !stack.is_empty();
+        match (top, ch) {
+            (Some(Quoting::Single), '\'')
+            | (Some(Quoting::Double), '"')
+            | (Some(Quoting::Substitution), ')') => {
+                stack.pop();
+            }
+            (Some(Quoting::Single), _) => {}
+            (None | Some(Quoting::Substitution), '#')
+                if previous.is_whitespace() || ";&|()".contains(previous) =>
+            {
+                while let Some(next) = chars.next_if(|&next| next != '\n') {
+                    text.push(next);
+                }
+                previous = ch;
+                continue;
+            }
+            (_, '\\') => {
+                if let Some(next) = chars.next() {
+                    text.push(next);
+                }
+                if !quoted {
+                    code.push_str("''");
+                }
+                previous = '\\';
+                continue;
+            }
+            (None | Some(Quoting::Substitution), '\'') => stack.push(Quoting::Single),
+            (None | Some(Quoting::Substitution), '"') => stack.push(Quoting::Double),
+            (_, '$') if chars.peek() == Some(&'(') => {
+                text.push('(');
+                chars.next();
+                stack.push(Quoting::Substitution);
+            }
+            (Some(Quoting::Substitution), '(') => stack.push(Quoting::Substitution),
+            _ => {}
+        }
+        if !quoted && !stack.is_empty() {
+            code.push_str("''");
+        } else if !quoted {
+            code.push(ch);
+        }
+        previous = ch;
+    }
+    finish(&mut lines, &mut text, &mut code);
+    lines
 }
 
 /// Whether a step only prints: every line of its script is one `echo` of a quoted text that
