@@ -1680,3 +1680,65 @@ fn a_here_document_runs_only_when_a_shell_reads_it() {
         );
     }
 }
+
+/// A here-document a shell reads is a script of its own: its options, exits and commands stay in
+/// it, and it ends at its own delimiter, read whole and at its redirection.
+#[test]
+fn a_here_document_is_a_script_of_its_own() {
+    let check = |lines: &[&str]| {
+        let script = lines.join("\n          ").replace("COMMAND", COMMAND);
+        let text = format!("jobs:\n  sdk:\n    steps:\n      - run: |\n          {script}\n");
+        (
+            strings(&command_problems(
+                "ci",
+                &document(&text),
+                &[("sdk", COMMAND)],
+            )),
+            script,
+        )
+    };
+    let missing = [format!("ci: sdk does not run {COMMAND} unconditionally")];
+    for lines in [
+        &["set -eux", "echo \"set +e\"", "COMMAND"][..],
+        &["set -eux", ": # set +e", "COMMAND"],
+        &["set -eux", "cat <<E+OF", "data", "E+OF", "COMMAND"],
+        &["set -eux", "cat <<E\"OF\"", "data", "EOF", "COMMAND"],
+        &[
+            "set -eux",
+            "echo \"<<WRONG\"; cat <<EOF",
+            "data",
+            "EOF",
+            "COMMAND",
+        ],
+        &["set -eux", "bash <<'EOF'", "exit 0", "EOF", "COMMAND"],
+        &["bash -s <<'EOF'", "set -eux", "true", "COMMAND", "EOF"],
+    ] {
+        let (problems, script) = check(lines);
+        assert_eq!(problems, Vec::<String>::new(), "{script}");
+    }
+    for lines in [
+        &["set -eux", "bash <<'EOF'", "COMMAND", "echo done", "EOF"][..],
+        &["bash <<'EOF'", "set -e", "EOF", "COMMAND", "echo done"],
+        &[
+            "set -eux",
+            "bash <<FIRST <<SECOND",
+            "set -e",
+            "COMMAND",
+            "FIRST",
+            ":",
+            "SECOND",
+        ],
+        &["set -eux", "cat <<EOF", "exit 0", " EOF", "COMMAND", "EOF"],
+        &[
+            "set -eux",
+            "bash -c true <<'EOF'",
+            "set -e",
+            "COMMAND",
+            "EOF",
+        ],
+        &["set -eux", "echo bash <<'EOF'", "set -e", "COMMAND", "EOF"],
+    ] {
+        let (problems, script) = check(lines);
+        assert_eq!(problems, missing, "{script}");
+    }
+}
