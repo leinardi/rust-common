@@ -14,7 +14,10 @@
 //! The wiring checks on a whole workflow: it passes as it is, and each alteration that would let a
 //! job be skipped or fail unseen is refused for its own reason.
 
-use super::{AuditSplit, CiWiring, GatedSteps, JobSkip, cache_problems, python_problems};
+use super::{
+    AuditSplit, CiWiring, GatedSteps, JobSkip, cache_problems, command_problems, fetch_problems,
+    python_problems,
+};
 use crate::ci::Output;
 use crate::strings;
 use crate::yaml::{Value, parse};
@@ -1402,4 +1405,340 @@ fn writers_of_different_jobs_collide_by_rendered_key() {
         strings(&cache_problems(&[("ci", &document(blank))])),
         Vec::<String>::new()
     );
+}
+
+/// A deny job that fetches both workspaces passes; without the second fetch, which `AuditSplit`
+/// does not miss, with it after the check, or under a condition, it is refused.
+#[test]
+fn every_workspace_is_fetched_before_the_offline_check() {
+    const DENY: &str = "jobs:
+  deny:
+    steps:
+      - run: cargo fetch --locked
+      - run: cargo fetch --locked --manifest-path meta/Cargo.toml
+      - run: make rust-deny-offline
+  audit:
+    steps:
+      - run: make rust-deny
+";
+    let check = |text: &str, manifests: &[&str]| {
+        strings(&fetch_problems("ci", &document(text), "deny", manifests))
+    };
+    let both = ["Cargo.toml", "meta/Cargo.toml"];
+    assert_eq!(check(DENY, &both), Vec::<String>::new());
+
+    let second = "      - run: cargo fetch --locked --manifest-path meta/Cargo.toml\n";
+    let offline = "      - run: make rust-deny-offline\n";
+    let dropped = DENY.replace(second, "");
+    let want = "ci: deny does not run cargo fetch --locked --manifest-path meta/Cargo.toml \
+                unconditionally before make rust-deny-offline";
+    for altered in [
+        dropped.clone(),
+        DENY.replace(&format!("{second}{offline}"), &format!("{offline}{second}")),
+        DENY.replace(second, &format!("{second}        if: inputs.x\n")),
+    ] {
+        assert_ne!(altered, DENY);
+        assert_eq!(check(&altered, &both), [want]);
+    }
+    let first = "      - run: cargo fetch --locked\n";
+    let elsewhere = DENY.replace(first, &format!("{first}        working-directory: meta\n"));
+    assert_ne!(elsewhere, DENY);
+    assert_eq!(
+        check(&elsewhere, &both),
+        [
+            "ci: deny does not run cargo fetch --locked unconditionally before make rust-deny-offline"
+        ]
+    );
+    let split = AuditSplit {
+        offline_job: "deny",
+        ..AUDIT
+    };
+    assert_eq!(split.problems(&document(&dropped)), []);
+
+    assert_eq!(
+        check(&DENY.replace(offline, ""), &both),
+        ["ci: deny does not run make rust-deny-offline unconditionally"]
+    );
+    assert_eq!(
+        check(DENY, &[]),
+        ["ci: no manifest to fetch; the check would pass on nothing"]
+    );
+}
+
+const JOBS: &str = "jobs:
+  sdk:
+    steps:
+      - run: |
+          set -eux
+          cargo clippy --workspace -- -D warnings
+";
+const COMMAND: &str = "cargo clippy --workspace -- -D warnings";
+
+/// A block or a function that swallows the command, and a directory set for every step.
+#[test]
+fn a_command_that_may_not_run_in_the_checkout_does_not_count() {
+    for (from, to) in [
+        ("set -eux", "set -eux\n          unused() { :"),
+        (
+            "set -eux",
+            "set -eux\n          if false; then if true; then :; fi",
+        ),
+        (
+            "set -eux",
+            "set -eux\n          for x in; do if true; then :; fi",
+        ),
+        (
+            "set -eux",
+            "set -eux\n          if false; then echo \"x; fi\"",
+        ),
+        ("set -eux", "set -eux\n          echo \"Run this:"),
+        ("set -eux", "set -eux\n          echo 'Run \"this\":"),
+        (
+            "  sdk:\n",
+            "  sdk:\n    defaults:\n      run:\n        working-directory: meta\n",
+        ),
+        (
+            "jobs:\n",
+            "defaults:\n  run:\n    working-directory: meta\njobs:\n",
+        ),
+    ] {
+        let altered = JOBS.replace(from, to);
+        assert_ne!(altered, JOBS, "{from:?} is gone");
+        assert_eq!(
+            strings(&command_problems(
+                "ci",
+                &document(&altered),
+                &[("sdk", COMMAND)]
+            )),
+            [format!("ci: sdk does not run {COMMAND} unconditionally")],
+            "{to:?}"
+        );
+    }
+}
+
+#[test]
+fn a_job_runs_the_command_it_stands_in_for() {
+    let check = |text: &str| {
+        strings(&command_problems(
+            "ci",
+            &document(text),
+            &[("sdk", COMMAND)],
+        ))
+    };
+    assert_eq!(check(JOBS), Vec::<String>::new());
+    for (from, to) in [
+        (" -D warnings", ""),
+        ("cargo clippy", "echo cargo clippy"),
+        ("  sdk:", "  other:"),
+        ("      - run", "      - if: inputs.x\n        run"),
+        (
+            "      - run",
+            "      - continue-on-error: true\n        run",
+        ),
+        (
+            "      - run",
+            "      - working-directory: meta\n        run",
+        ),
+        ("set -eux", "set -ux"),
+        ("set -eux", "set -eux\n          exit 0"),
+        ("set -eux", "set -eux\n          set +e"),
+        ("set -eux", "set -eux\n          if false; then"),
+        ("set -eux", "set -eux\n          unused() {"),
+        (
+            "set -eux",
+            "set -eux\n          find . | while read -r f; do",
+        ),
+        ("set -eux", "set -eux\n          true; if false; then"),
+        ("set -eux", "set -eux\n          true || exit"),
+        ("set -eux", "set -eux\n          false &&"),
+        (
+            "set -eux",
+            "set -eux\n          if false; then\n          if true; then x; fi",
+        ),
+        (
+            "set -eux",
+            "set -eux\n          if true; then\n            exit 0\n          fi",
+        ),
+        ("set -eux", "if false; then\n          set -eux"),
+        ("set -eux", "set -eux\n          echo \\"),
+        ("set -eux", "set -eux\n          return # a note"),
+        ("set -eux", "set -eux\n          set \"+e\""),
+        ("set -eux", "set -eux\n          set '+e'"),
+        (
+            "set -eux",
+            "set -eux\n          echo $(printf x)#literal; exit 0",
+        ),
+        ("set -eux", "set -eux\n          cat >notes <<'EOF'"),
+        (" -D warnings", " -D warnings || true"),
+    ] {
+        let altered = JOBS.replace(from, to);
+        assert_ne!(altered, JOBS, "{from:?} is gone");
+        assert_eq!(
+            check(&altered),
+            [format!("ci: sdk does not run {COMMAND} unconditionally")],
+            "{to:?}"
+        );
+    }
+    assert_eq!(
+        strings(&command_problems("ci", &document(JOBS), &[])),
+        ["ci: no command to look for; the check would pass on nothing"]
+    );
+}
+
+/// The only command of a script, one after texts that name shell words, and one of a script piped
+/// into another shell.
+#[test]
+fn a_command_is_found_past_texts_and_substitutions() {
+    let check = |text: &str| {
+        strings(&command_problems(
+            "ci",
+            &document(text),
+            &[("sdk", COMMAND)],
+        ))
+    };
+    for script in [
+        COMMAND.to_owned(),
+        format!(
+            "|
+          set -eux
+          echo \"else if needed\"
+          echo 'x; if it'\\''s so' \"then \\\" if\" # don't
+          echo \"Several
+          # lines; if
+          done\"
+          {COMMAND}"
+        ),
+        format!(
+            "|
+          set -eux
+          cargo fetch --locked;# don't
+          echo \"$(echo 'a\"b')\"
+          echo \"Failed to return data\"
+          version=$(printf '%s' \"a
+          b\")
+          echo \"done\"
+          value=\"$(# don't read this as a text
+          printf x
+          )\"
+          cat >notes <<'EOF'
+          it's only data: exit 0
+          EOF
+          {COMMAND}"
+        ),
+        format!(
+            "|
+          mkdir -p target
+          flatpak run --devel \\
+            --command=bash org.gnome.Sdk -s <<'CHECKS'
+          set -eux
+          cd checkout
+          if [ -z \"$want\" ] || [ \"$have\" != \"$want\" ]; then
+            if true; then echo no
+            exit 1
+          fi; fi
+          {COMMAND}
+          make rust-doc
+          CHECKS"
+        ),
+    ] {
+        let text = format!("jobs:\n  sdk:\n    steps:\n      - run: {script}\n");
+        assert_eq!(check(&text), Vec::<String>::new(), "{script}");
+    }
+}
+
+/// A here-document that no shell reads, or whose shell's failure is excused, runs nothing.
+#[test]
+fn a_here_document_runs_only_when_a_shell_reads_it() {
+    let check = |text: &str| {
+        strings(&command_problems(
+            "ci",
+            &document(text),
+            &[("sdk", COMMAND)],
+        ))
+    };
+    for script in [
+        format!(
+            "|
+          set -eux
+          cat >notes <<EOF
+          {COMMAND}
+          EOF"
+        ),
+        format!(
+            "|
+          flatpak run --command=bash org.gnome.Sdk -s <<'CHECKS' || true
+          set -eux
+          {COMMAND}
+          CHECKS"
+        ),
+    ] {
+        let text = format!("jobs:\n  sdk:\n    steps:\n      - run: {script}\n");
+        assert_eq!(
+            check(&text),
+            [format!("ci: sdk does not run {COMMAND} unconditionally")],
+            "{script}"
+        );
+    }
+}
+
+/// A here-document a shell reads is a script of its own: its options, exits and commands stay in
+/// it, and it ends at its own delimiter, read whole and at its redirection.
+#[test]
+fn a_here_document_is_a_script_of_its_own() {
+    let check = |lines: &[&str]| {
+        let script = lines.join("\n          ").replace("COMMAND", COMMAND);
+        let text = format!("jobs:\n  sdk:\n    steps:\n      - run: |\n          {script}\n");
+        (
+            strings(&command_problems(
+                "ci",
+                &document(&text),
+                &[("sdk", COMMAND)],
+            )),
+            script,
+        )
+    };
+    let missing = [format!("ci: sdk does not run {COMMAND} unconditionally")];
+    for lines in [
+        &["set -eux", "echo \"set +e\"", "COMMAND"][..],
+        &["set -eux", ": # set +e", "COMMAND"],
+        &["set -eux", "cat <<E+OF", "data", "E+OF", "COMMAND"],
+        &["set -eux", "cat <<E\"OF\"", "data", "EOF", "COMMAND"],
+        &[
+            "set -eux",
+            "echo \"<<WRONG\"; cat <<EOF",
+            "data",
+            "EOF",
+            "COMMAND",
+        ],
+        &["set -eux", "bash <<'EOF'", "exit 0", "EOF", "COMMAND"],
+        &["bash -s <<'EOF'", "set -eux", "true", "COMMAND", "EOF"],
+    ] {
+        let (problems, script) = check(lines);
+        assert_eq!(problems, Vec::<String>::new(), "{script}");
+    }
+    for lines in [
+        &["set -eux", "bash <<'EOF'", "COMMAND", "echo done", "EOF"][..],
+        &["bash <<'EOF'", "set -e", "EOF", "COMMAND", "echo done"],
+        &[
+            "set -eux",
+            "bash <<FIRST <<SECOND",
+            "set -e",
+            "COMMAND",
+            "FIRST",
+            ":",
+            "SECOND",
+        ],
+        &["set -eux", "cat <<EOF", "exit 0", " EOF", "COMMAND", "EOF"],
+        &[
+            "set -eux",
+            "bash -c true <<'EOF'",
+            "set -e",
+            "COMMAND",
+            "EOF",
+        ],
+        &["set -eux", "echo bash <<'EOF'", "set -e", "COMMAND", "EOF"],
+    ] {
+        let (problems, script) = check(lines);
+        assert_eq!(problems, missing, "{script}");
+    }
 }

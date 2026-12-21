@@ -101,6 +101,21 @@ fn walk_steps(file: &str, node: &Value, steps: &mut Vec<ActionStep>) {
     }
 }
 
+/// An Actions expression with single spaces, but for those inside its `'texts'`, which Actions keeps.
+pub(crate) fn one_spaced(expression: &str) -> String {
+    let mut spaced = String::new();
+    let mut quoted = false;
+    for character in expression.trim().chars() {
+        quoted ^= character == '\'';
+        if quoted || !character.is_whitespace() {
+            spaced.push(character);
+        } else if !spaced.ends_with(' ') {
+            spaced.push(' ');
+        }
+    }
+    spaced
+}
+
 /// One job of a workflow: the jobs it needs, and its steps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Job {

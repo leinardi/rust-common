@@ -18,7 +18,9 @@
 //!
 //! - [`CiWiring`]: the jobs of a workflow that gates whole jobs.
 //! - [`GatedSteps`]: one required job that always reports and gates its later steps.
-//! - [`AuditSplit`]: cargo-deny offline in the per-change job, the advisories in the audit job.
+//! - [`AuditSplit`]: cargo-deny offline in the per-change job, the advisories in the audit job;
+//!   [`fetch_problems`]: that job fetches every workspace first, where a repository has several.
+//! - [`command_problems`]: a job runs the command it stands in for.
 //! - [`cache_problems`] and [`python_problems`]: the caches those jobs share.
 //!
 //! No check reads an action's version: the pins are Dependabot's to move.
@@ -28,6 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::mem;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -35,7 +38,7 @@ use regex::Regex;
 use super::CiGates;
 use super::rules::Output;
 use crate::toolchain::{PinValue, one_value};
-use crate::yaml::{Value, jobs, scalar_text};
+use crate::yaml::{Value, jobs, one_spaced, scalar_text};
 use crate::{Problem, regex};
 
 /// The action that decides what a change can affect.
@@ -487,6 +490,90 @@ impl AuditSplit<'_> {
         }
         problems
     }
+}
+
+/// Every one of `commands` (a job and a command) no step of its job runs unconditionally. It holds a
+/// job to the command of the hook it stands in for, beside [`CiGates::skipped_hook_runners`], which
+/// only names the job. No command is a problem.
+///
+/// The command is the whole script of a step with no `if:`, `continue-on-error:` or
+/// `working-directory:`, or one line of a longer one, as in a script piped into an SDK shell: then
+/// after a `set -e`, outside every block, and with no line before it that could end the script with
+/// success or excuse what follows (`exit 0`, `exec`, `set +e`, a function). What a heredoc is piped
+/// into, and a `cd`, are out of this check's sight.
+#[must_use]
+pub fn command_problems(file: &str, workflow: &Value, commands: &[(&str, &str)]) -> Vec<Problem> {
+    if commands.is_empty() {
+        return vec![Problem::at(
+            file,
+            "no command to look for; the check would pass on nothing",
+        )];
+    }
+    commands
+        .iter()
+        .filter(|(name, command)| {
+            !job(workflow, name).is_some_and(|job| {
+                !runs_elsewhere(workflow, job)
+                    && steps(job)
+                        .iter()
+                        .any(|step| certain_commands(step).iter().any(|line| line == command))
+            })
+        })
+        .map(|(name, command)| {
+            Problem::at(
+                file,
+                format!("{name} does not run {command} unconditionally"),
+            )
+        })
+        .collect()
+}
+
+/// Every one of `manifests`, the root manifest of each workspace of the repository, whose locked
+/// dependencies the offline job `name` does not fetch, each in a step of its own, before it runs
+/// `make rust-deny-offline`: `cargo fetch --locked` for `Cargo.toml`, the same with
+/// `--manifest-path <manifest>` for another. [`AuditSplit`] reads the first fetch alone, so a
+/// repository with a second workspace needs both checks: without its fetch, the offline check of that
+/// workspace passes or fails by what the runner's cache holds. No manifest is a problem.
+#[must_use]
+pub fn fetch_problems(
+    file: &str,
+    workflow: &Value,
+    name: &str,
+    manifests: &[&str],
+) -> Vec<Problem> {
+    if manifests.is_empty() {
+        return vec![Problem::at(
+            file,
+            "no manifest to fetch; the check would pass on nothing",
+        )];
+    }
+    let place = |command: &str| {
+        job(workflow, name)
+            .filter(|job| !runs_elsewhere(workflow, job))
+            .and_then(|job| steps(job).iter().position(|step| runs(step, command)))
+    };
+    let Some(offline) = place("make rust-deny-offline") else {
+        return vec![Problem::at(
+            file,
+            format!("{name} does not run make rust-deny-offline unconditionally"),
+        )];
+    };
+    manifests
+        .iter()
+        .map(|manifest| match *manifest {
+            "Cargo.toml" => "cargo fetch --locked".to_owned(),
+            other => format!("cargo fetch --locked --manifest-path {other}"),
+        })
+        .filter(|fetch| place(fetch).is_none_or(|fetched| offline < fetched))
+        .map(|fetch| {
+            Problem::at(
+                file,
+                format!(
+                    "{name} does not run {fetch} unconditionally before make rust-deny-offline"
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Whether a step reads the advisories: the audit's own command, a make target that does, the
@@ -1447,15 +1534,10 @@ fn grouped(condition: &str) -> String {
     }
 }
 
-/// The `if:` of a job or a step, without its `${{ }}` and with single spaces.
+/// The `if:` of a job or a step, without its `${{ }}` and with single spaces outside its texts.
 fn condition(node: &Value) -> Option<String> {
     let written = scalar_text(node.get("if")?);
-    Some(
-        expression(&written)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(one_spaced(expression(&written)))
 }
 
 /// The expression in `${{ }}`, or the text as it is.
@@ -1474,7 +1556,18 @@ fn commands(step: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Whether a step runs `command` whenever its job runs, and fails the job when it fails. The command
+/// Whether the scripts of a job run in another directory than the checkout's root, by its
+/// `defaults: run:` or the workflow's: a command there may read another workspace.
+pub(crate) fn runs_elsewhere(workflow: &Value, job: &Value) -> bool {
+    [workflow, job].iter().any(|node| {
+        node.get("defaults")
+            .and_then(|defaults| defaults.get("run"))
+            .is_some_and(|run| run.get("working-directory").is_some())
+    })
+}
+
+/// Whether a step runs `command` in the checkout whenever its job runs, and fails the job when it
+/// fails. The command
 /// is the whole script, but for comments and the shell's options before it: as one line of a longer
 /// one it could sit under a shell condition, or before a line that hides its failure, which even
 /// `set` does in a shell without `-e`.
@@ -1486,7 +1579,347 @@ fn runs(step: &Value, command: &str) -> bool {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .skip_while(|line| OPTIONS.is_match(line))
         .collect();
-    lines == [command] && step.get("if").is_none() && step.get("continue-on-error").is_none()
+    lines == [command]
+        && ["if", "continue-on-error", "working-directory"]
+            .iter()
+            .all(|key| step.get(key).is_none())
+}
+
+/// The commands a step surely runs, in the checkout, whenever its job runs, each failing the job when
+/// it fails: the only one of its script, or those after a `set -e`, outside every block, up to the
+/// first line that could end the script with success, or excuse or skip what follows. A line continued
+/// with a backslash is one command. A block that is closed again, such as a guard that ends in
+/// `exit 1`, leaves what follows it alone. A here-document that a shell reads as its script is a
+/// script of its own, with its own options, and counts when that shell's failure fails the step.
+pub(crate) fn certain_commands(step: &Value) -> Vec<String> {
+    if ["if", "continue-on-error", "working-directory"]
+        .iter()
+        .any(|key| step.get(key).is_some())
+    {
+        return Vec::new();
+    }
+    let script = step
+        .get("run")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .replace("\\\n", " ");
+    certain_lines(&shell_lines(&script))
+}
+
+/// The commands a script of `lines` surely runs, each failing the script when it fails.
+fn certain_lines(lines: &[ShellLine]) -> Vec<String> {
+    static ERREXIT: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"^set -[a-z]*e[a-z]*(?: (?:-o )?pipefail)?$"));
+    /// What ends the script with success or lets a failure pass, a function or a group, and a list
+    /// that goes on in the next line.
+    static STOP: LazyLock<Regex> = LazyLock::new(|| {
+        regex(concat!(
+            r"\b(?:exit|return)(?:\s+0\b|\s*(?:$|[;}]|&&|\|\|)|\s+[^\s\d])|\bexec\b",
+            r"|\bset \+[a-z]*e|\bset \+o errexit|^function\b|^[\w-]+\s*\(\)",
+            r"|^[{(]|[{(]$|(?:&&|\|)$",
+        ))
+    });
+    static OPENS: LazyLock<Regex> = LazyLock::new(|| {
+        regex(concat!(
+            r"(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)(?:!\s+)?",
+            r"(?:if|for|while|until|case|select)\b",
+        ))
+    });
+    static CLOSES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^|;\s*)(?:fi|done|esac)\b"));
+    /// A `set` command that turns errexit off, read with its quotes removed: `set "+e"` is
+    /// `set +e`.
+    static SET_OFF: LazyLock<Regex> = LazyLock::new(|| {
+        regex(concat!(
+            r"(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)set\s+(?:\S+\s+)*?",
+            r"(?:\+[a-z]*e[a-z]*|\+o\s+errexit)\b",
+        ))
+    });
+    if let [only] = lines {
+        let mut certain = vec![only.text.clone()];
+        if let Some(body) = &only.body {
+            certain.extend(certain_lines(body));
+        }
+        return certain;
+    }
+    let mut certain = Vec::new();
+    let mut errexit = false;
+    let mut depth = 0_usize;
+    for (index, line) in lines.iter().enumerate() {
+        let ShellLine {
+            text,
+            code,
+            bare,
+            body,
+        } = line;
+        if STOP.is_match(code) || SET_OFF.is_match(bare) || (depth == 0 && code.starts_with("exit"))
+        {
+            break;
+        }
+        depth += OPENS.find_iter(code).count();
+        if depth == 0 {
+            if errexit {
+                certain.push(text.clone());
+            }
+            // The shell's status is this script's when it is the last line, or fails it with -e.
+            if let Some(body) = body
+                && (errexit || index + 1 == lines.len())
+            {
+                certain.extend(certain_lines(body));
+            }
+            errexit |= ERREXIT.is_match(code);
+        }
+        depth = depth.saturating_sub(CLOSES.find_iter(code).count());
+    }
+    certain
+}
+
+/// One logical line of a shell script: as written; as code, where every quoted text, command
+/// substitution and escaped character is `''` and the comment is gone; bare, without its comment
+/// and quotes; and the lines of the here-document a shell reads from it as its script.
+struct ShellLine {
+    text: String,
+    code: String,
+    bare: String,
+    body: Option<Vec<ShellLine>>,
+}
+
+/// Where a scan of a shell script stands: in a single- or double-quoted text, in a command
+/// substitution, or in a parenthesis inside one; the last two hold code again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quoting {
+    Single,
+    Double,
+    Substitution,
+    Group,
+}
+
+/// The word that closes a here-document, with its quotes removed, and whether `<<-` strips the
+/// leading tabs of its lines.
+struct Delimiter {
+    word: String,
+    strip_tabs: bool,
+}
+
+/// The logical lines of a script that holds no comment or blank line. A text or a command
+/// substitution that goes on in the next line keeps it: what it holds is no command. The body of a
+/// here-document is no line of the script; it is the script of the line that opens it when a shell
+/// reads it, as the only here-document of that line.
+fn shell_lines(script: &str) -> Vec<ShellLine> {
+    let mut lines = Vec::new();
+    let mut line = ShellLine {
+        text: String::new(),
+        code: String::new(),
+        bare: String::new(),
+        body: None,
+    };
+    let mut pending: Vec<Delimiter> = Vec::new();
+    let mut stack: Vec<Quoting> = Vec::new();
+    let mut chars = script.char_indices().peekable();
+    let mut previous = '\n';
+    while let Some((at, ch)) = chars.next() {
+        let top = stack.last().copied();
+        if stack.is_empty() && ch == '\n' {
+            let end = end_line(script, at + 1, &mut pending, &mut line, &mut lines);
+            while chars.next_if(|&(next, _)| next < end).is_some() {}
+            previous = ch;
+            continue;
+        }
+        if stack.is_empty()
+            && previous != '<'
+            && script[at..].starts_with("<<")
+            && !script[at..].starts_with("<<<")
+            && let Some(delimiter) = heredoc_delimiter(&script[at + 2..])
+        {
+            pending.push(delimiter);
+        }
+        line.text.push(ch);
+        let quoted = !stack.is_empty();
+        let mut after = ch;
+        let mut bare = true;
+        match (top, ch) {
+            (Some(Quoting::Single), '\'') | (Some(Quoting::Double), '"') => {
+                stack.pop();
+                bare = false;
+            }
+            (Some(Quoting::Group), ')') => {
+                stack.pop();
+            }
+            // A substitution goes on as part of the word around it; a group ends a word.
+            (Some(Quoting::Substitution), ')') => {
+                stack.pop();
+                after = 'a';
+            }
+            (Some(Quoting::Single), _) => {}
+            (None | Some(Quoting::Substitution | Quoting::Group), '#')
+                if previous.is_whitespace() || ";&|()".contains(previous) =>
+            {
+                while let Some((_, next)) = chars.next_if(|&(_, next)| next != '\n') {
+                    line.text.push(next);
+                }
+                previous = ch;
+                continue;
+            }
+            (_, '\\') => {
+                if let Some((_, next)) = chars.next() {
+                    line.text.push(next);
+                    line.bare.push(next);
+                }
+                if !quoted {
+                    line.code.push_str("''");
+                }
+                previous = 'a';
+                continue;
+            }
+            (None | Some(Quoting::Substitution | Quoting::Group), '\'') => {
+                stack.push(Quoting::Single);
+                bare = false;
+            }
+            (None | Some(Quoting::Substitution | Quoting::Group), '"') => {
+                stack.push(Quoting::Double);
+                bare = false;
+            }
+            (_, '$') if chars.peek().is_some_and(|&(_, next)| next == '(') => {
+                line.text.push('(');
+                line.bare.push_str("$(");
+                bare = false;
+                chars.next();
+                stack.push(Quoting::Substitution);
+                // A word starts again inside.
+                after = '(';
+            }
+            (Some(Quoting::Substitution | Quoting::Group), '(') => stack.push(Quoting::Group),
+            _ => {}
+        }
+        if bare {
+            line.bare.push(ch);
+        }
+        if !quoted && !stack.is_empty() {
+            line.code.push_str("''");
+        } else if !quoted {
+            line.code.push(ch);
+        }
+        previous = after;
+    }
+    finish(&mut lines, &mut line);
+    lines
+}
+
+/// Ends a line at `start`, where the bodies of its `pending` here-documents start, and gives where
+/// the script goes on after them. The only body of a line that runs a shell is its script.
+fn end_line(
+    script: &str,
+    start: usize,
+    pending: &mut Vec<Delimiter>,
+    line: &mut ShellLine,
+    lines: &mut Vec<ShellLine>,
+) -> usize {
+    let mut end = start;
+    let mut bodies = Vec::new();
+    for delimiter in pending.drain(..) {
+        let (body, length) = heredoc(&script[end..], &delimiter);
+        bodies.push(body);
+        end += length;
+    }
+    if let [body] = bodies.as_slice()
+        && reads_as_script(line.code.trim())
+    {
+        line.body = Some(shell_lines(body));
+    }
+    finish(lines, line);
+    end
+}
+
+/// Adds a line that holds code, trimmed, to `lines`, and starts the next one.
+fn finish(lines: &mut Vec<ShellLine>, line: &mut ShellLine) {
+    let done = mem::replace(
+        line,
+        ShellLine {
+            text: String::new(),
+            code: String::new(),
+            bare: String::new(),
+            body: None,
+        },
+    );
+    if !done.code.trim().is_empty() {
+        lines.push(ShellLine {
+            text: done.text.trim().to_owned(),
+            code: done.code.trim().to_owned(),
+            bare: done.bare.trim().to_owned(),
+            body: done.body,
+        });
+    }
+}
+
+/// The body of a here-document at the start of `rest`, up to the line that is its delimiter as
+/// written (after its leading tabs, for `<<-`), and the length of the body and that line, which the
+/// script skips. A body that is never closed goes on to the end.
+fn heredoc<'src>(rest: &'src str, delimiter: &Delimiter) -> (&'src str, usize) {
+    let mut length = 0;
+    for raw in rest.split_inclusive('\n') {
+        let written = raw.strip_suffix('\n').unwrap_or(raw);
+        let written = if delimiter.strip_tabs {
+            written.trim_start_matches('\t')
+        } else {
+            written
+        };
+        if written == delimiter.word {
+            return (&rest[..length], length + raw.len());
+        }
+        length += raw.len();
+    }
+    (rest, rest.len())
+}
+
+/// The delimiter of the here-document whose redirection `rest` follows, after its `<<`: the whole
+/// shell word, with its quotes removed. None when there is no word.
+fn heredoc_delimiter(rest: &str) -> Option<Delimiter> {
+    let (strip_tabs, rest) = rest
+        .strip_prefix('-')
+        .map_or((false, rest), |after| (true, after));
+    let mut chars = rest.trim_start_matches([' ', '\t']).chars().peekable();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some('\''), _) => word.push(ch),
+            (Some(_), '\\') => {
+                // In double quotes a backslash escapes only these; otherwise it stays.
+                match chars.next_if(|next| "$`\"\\".contains(*next)) {
+                    Some(next) => word.push(next),
+                    None => word.push(ch),
+                }
+            }
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                quoted = true;
+            }
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            (None, _) if ch.is_whitespace() || ";&|<>()".contains(ch) => break,
+            _ => word.push(ch),
+        }
+    }
+    (quoted || !word.is_empty()).then_some(Delimiter { word, strip_tabs })
+}
+
+/// Whether the line that opens a here-document (`code`) runs a shell that reads it as its script:
+/// a shell as its command, or the command of `flatpak run`, without `-c`, and nothing after the
+/// redirection that could change or excuse its result.
+fn reads_as_script(code: &str) -> bool {
+    static SHELL: LazyLock<Regex> = LazyLock::new(|| {
+        regex(concat!(
+            r"^(?:\w+=\S*\s+)*(?:\S*/)?(?:ba|da|z)?sh(?:\s|$)",
+            r"|^flatpak\s+run\s.*--command=(?:\S*/)?(?:ba|da|z)?sh\s",
+        ))
+    });
+    static INLINE: LazyLock<Regex> = LazyLock::new(|| regex(r"\s-[a-zA-Z]*c[a-zA-Z]*(?:\s|$)"));
+    static LAST: LazyLock<Regex> = LazyLock::new(|| regex(r"<<-?\s*\S+$"));
+    SHELL.is_match(code) && !INLINE.is_match(code) && LAST.is_match(code)
 }
 
 /// Whether a step only prints: every line of its script is one `echo` of a quoted text that
