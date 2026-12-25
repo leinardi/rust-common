@@ -21,7 +21,6 @@
 mod common;
 
 use common::{Kind, Loaded, Schema, Value};
-use config_layer::yaml::Booleans;
 use config_layer::{
     BareZero, BoolSpelling, DayUnit, DurationSyntax, EmptyValue, EnvOverlay, IntegerSyntax,
     IntegerText, ItemTrim, ListSplit, Map, Node, Origin, Raw, ScalarLists, Typing, Unseparated,
@@ -92,7 +91,6 @@ fn load(text: &str, environment: &[&str]) -> Loaded {
     common::load(
         &SCHEMA,
         typing(),
-        Booleans::GoYamlV3,
         &overlay(|path| SCHEMA.knows(path)),
         text,
         environment,
