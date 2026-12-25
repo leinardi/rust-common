@@ -218,7 +218,7 @@ Run before considering an edit done. `make check` applies to every row.
 | `.license-headers.conf` | `pre-commit run check-license-headers --all-files`, and see a file without the header fail it |
 | `scripts/release-bump.sh`, `scripts/release-bump.test.sh`, `.mk/release.mk` | `make release-bump-test`; `make release-bump VERSION=<higher>` changes only the version lines (then `git checkout Cargo.toml Cargo.lock`) |
 | `meta/**` | `cargo test -p meta` |
-| `**/*.md`, `.agents/skills/**` | `pre-commit run lychee --all-files` (offline links and fragments); prose wraps at 100 columns |
+| `**/*.md`, `.agents/skills/**` | `pre-commit run markdownlint-cli2 --all-files` (relative links and fragments, prose wrapped at 100 columns; without `--all-files`, pre-commit hides unstaged edits from the hook) |
 
 ## Project skills
 
