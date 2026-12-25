@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/leinardi/ai-code-review/v1/schema/settings.schema.json
+#
+# How https://github.com/leinardi/ai-code-review reviews the pull requests here. Only the version on
+# main counts. AGENTS.md ("Pull request reviews") says how to work with it.
+
+# gh-leinardi-iac requires the check this reports, so switching it off here blocks every merge.
+approve: true
+
+guidance:
+  - .agents/skills/adversarial-review/SKILL.md
+  - AGENTS.md
+
+instructions:
+  - text: |
+      CI runs the gates, so do not report missing evidence that they were run.
+  - text: |
+      These files are copies from make-common, where a change to them is made and reviewed. Report
+      only an edit that does not come from there, or what would break this repository.
+    paths:
+      - .mk/.mk-common-version
+      - .mk/help.mk
+      - .mk/password.mk
+      - .mk/pre-commit.mk
+      - .mk/rust.mk
+      - scripts/bootstrap-mk-common.sh
+
+# Not written here: copies of the consumers' files, recorded answers of their binaries, golden files
+# and test certificates. Lock files are left out by default, and in Dependabot's updates they are
+# reviewed by their release notes.
+exclude:
+  - crates/*/tests/testdata/**
+
+skip:
+  titles: [WIP]
+
+related:
+  - repos: [leinardi/gh-composite-actions, leinardi/gh-reusable-workflows, leinardi/make-common]
+    why: >-
+      The actions and workflows that .github/workflows call, pinned by SHA, and the make fragments
+      and license header hook copied or pinned from make-common. Look there when a pin moves, or for
+      the inputs of a call.
+    clone: on-demand
+  - repos: [leinardi/bitgauge, leinardi/runhold, leinardi/swarm-scheduler-exporter]
+    why: >-
+      Typical consumers of the crates, by git tag: runhold uses all seven, swarm-scheduler-exporter
+      the async harness and the Docker client, bitgauge the sync harness and the config loader. Look
+      there when a public signature, a feature, a default or a repo-meta check changes, to see what
+      would break.
+    clone: on-demand

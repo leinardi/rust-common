@@ -60,6 +60,9 @@ Pull requests are merged with merge commits; squash and rebase merging are disab
 therefore lands on `main` as it is, so each one needs a correct type, not just the pull request as a
 whole.
 
+An automatic reviewer comments on pull requests. On one from a fork, a maintainer starts it. If one
+of its findings is wrong, say why in its conversation.
+
 ## Releasing
 
 A release is one workflow, `release.yaml` on gh-reusable-workflows, and one merge, so a `vX.Y.Z`
@@ -74,7 +77,9 @@ tag always marks a tree whose crates carry version `X.Y.Z`:
    workflow pushes it as the one commit of a `release/vX.Y.Z` branch and opens a
    `chore(release): bump version to X.Y.Z` pull request, with CI dispatched on it.
 2. Review and merge that pull request with a merge commit once CI is green. Do not push to the
-   branch or use "Update branch": dispatch the Release workflow again with the same version.
+   branch or use "Update branch": dispatch the Release workflow again with the same version. It is
+   opened with `GITHUB_TOKEN`, so it gets no automatic review: merge it with the maintainer's
+   bypass.
 3. The push to `main` runs the same workflow: it checks that the merge is exactly that bump pull
    request, waits for CI on the merge commit, checks the advisories again, which that run skips,
    then

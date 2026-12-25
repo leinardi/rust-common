@@ -55,6 +55,7 @@ The Makefile pulls shared snippets from `leinardi/make-common@v1` into `.mk/` on
 | `.github/workflows/scheduled-scan.yaml` | the advisories against `main`, weekly |
 | `.github/workflows/release.yaml` | the **Release** workflow, on gh-reusable-workflows: a dispatch checks the advisories (`audit`), writes the crates' version (`make release-bump`) on a `release/vX.Y.Z` branch and opens its pull request (`version-bump-pr`); its merge is checked and waited on (`release-on-merge`), audited again and tagged `vX.Y.Z` (`simple-tag-and-release`) |
 | `.github/workflows/pre-commit-warmup.yaml` | refreshes the pre-commit cache on `main` (hook config change, weekly) and prunes the older entries |
+| `.github/workflows/ai-review.yaml`, `.ai-code-review.yaml` | the review of every pull request by ai-code-review and its settings ([Pull request reviews](#pull-request-reviews)) |
 | `.license-headers.conf` | which files carry the licence header and its text, for make-common's `check-license-headers` hook |
 | `scripts/` | the make-common bootstrap, the release bump (`release-bump.sh` and its `release-bump.test.sh`, behind `make release-bump` and `make release-bump-test` in `.mk/release.mk`) and the Claude Code `rustfmt` hook (`scripts/hooks/rustfmt-on-edit.sh`, wired in `.claude/settings.json`) |
 | `.agents/skills/` | project skills; `.claude/skills` is a symlink to it |
@@ -132,8 +133,8 @@ relicenses it here. The make-common files are exempt: they carry make-common's o
 ## Conventions
 
 - Pin every action and reusable workflow by full commit SHA, with the version in a trailing comment
-  (`@<sha> # vX.Y.Z`). The toolchain step is `rustup toolchain install`, which installs what
-  `rust-toolchain.toml` names.
+  (`@<sha> # vX.Y.Z`), except ai-code-review in `ai-review.yaml`, at `@v1`. The toolchain step is
+  `rustup toolchain install`, which installs what `rust-toolchain.toml` names.
 - Give every workflow a top-level `permissions: contents: read`, and widen it only on the job that
   needs more.
 - Pass `${{ }}` expressions into `run:` scripts through `env:`, never inline them in the script.
@@ -143,6 +144,29 @@ relicenses it here. The make-common files are exempt: they carry make-common's o
   in `pre-commit-all`'s `SKIP`, with the job named in a comment.
 - Prose in Markdown wraps at 100 columns (markdownlint `line-length`, `.editorconfig`); tables, code
   blocks and headings may run longer.
+
+## Pull request reviews
+
+[ai-code-review](https://github.com/leinardi/ai-code-review) reviews every pull request with Claude
+(`.github/workflows/ai-review.yaml`, settings in `.ai-code-review.yaml`; the versions on `main`
+count). The App `leinardi-ai-review-public` posts the results. It replaces CodeRabbit: do not comment
+`@coderabbitai` any more.
+
+- **It starts by itself** when a pull request is opened, marked ready or pushed to. Comment `/review`,
+  with nothing else in the comment, to get a review again or after a failed one. Every review uses the
+  maintainer's Claude plan, so push finished work, not every small step.
+- **One comment is the summary**, edited after each round: the result, the open findings and a prompt
+  with all of them. New findings on the diff also get inline comments. Older reviews are hidden.
+- **Check each finding against the code.** Fix it, or answer in its conversation why it does not hold:
+  the next round reads the answer. Conversations about fixed findings are resolved automatically.
+- **The required check `ai-code-review (main)`** is green when nothing blocks the merge, yellow while
+  there is no result, and red for blocking findings or a failed review; its text gives the reason.
+- **Approvals:** the App approves the maintainer's pull requests when nothing blocks them. It never
+  approves those of bots, such as Dependabot, or from forks: they get the comment, the check and,
+  where something blocks, a request for changes, and the maintainer decides. A fork's pull request
+  needs a `/review` from the maintainer for each commit.
+- A push makes the approval outdated, and a pull request has to be up to date with `main`: update it
+  once, right before the merge.
 
 ## Commit messages
 

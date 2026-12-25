@@ -66,7 +66,8 @@ that loosens one (a narrower walk, a dropped negative control) is a finding unle
 ### Workflows
 
 - Every action and reusable workflow is pinned by full commit SHA, with the version in a
-  trailing comment that matches the SHA. A tag or branch ref is a finding.
+  trailing comment that matches the SHA. A tag or branch ref is a finding, except ai-code-review
+  in `ai-review.yaml`, at `@v1`.
 - Top-level `permissions: contents: read`; a job that needs more says so on the job, and no
   more than it uses. A write permission on a job that runs pull-request code is **critical**.
 - No `${{ }}` expression inlined in a `run:` script or a `github-script` body: it goes through
@@ -74,9 +75,9 @@ that loosens one (a narrower walk, a dropped negative control) is a finding unle
   script injection, **critical**.
 - A job gated on `github.event_name == 'pull_request'` must not be a required check that other
   events need to report.
-- `ci-result` is the one required check. A gating job missing from its `needs` gates nothing; a
-  result other than `success` may pass it only for `conventional-commits`, skipped off pull
-  requests, and for `audit`, where `changes` decided exactly `deps=false`. `pre-commit-all` installs
+- `ci-result` is the one required check of CI. A gating job missing from its `needs` gates
+  nothing; a result other than `success` may pass it only for `conventional-commits`, skipped off
+  pull requests, and for `audit`, where `changes` decided exactly `deps=false`. `pre-commit-all` installs
   every tool its hooks need, and its `SKIP` lists only hooks a dedicated job runs.
 - A release or other writing workflow refuses to run from anything but the default branch.
 - Reason through every trigger a changed workflow has: pull request, push, dispatch, schedule.
