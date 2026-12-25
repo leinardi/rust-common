@@ -616,7 +616,9 @@ fn documents() {
     ]);
 }
 
-/// Keys are compared as read, whatever their quotes and tags.
+/// Keys are compared as read, whatever their quotes and standard tags. A key with a local tag
+/// (`!str a`) is not seen as a duplicate of the same key without it: the later value wins, as the
+/// last rows show.
 #[test]
 fn duplicate_keys_are_refused() {
     assert_rows(&[
