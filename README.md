@@ -195,10 +195,10 @@ remote before its push), the checksum order, the reused-image match,
 and `the_tag_is_made_only_with_a_readable_record`; and every check that runs a tool, such as
 droast.
 
-What upstream tools check instead: Markdown links and fragments are lychee's (a pre-commit hook,
-`--offline --include-fragments`), and the licence headers are make-common's `check-license-headers`
-hook's, from each repository's own `.license-headers.conf`. A pin outside the Rust presets is a
-`PinSource` with the project's own pattern, held by `one_value`.
+What upstream tools check instead: relative Markdown links and fragments are
+`markdownlint-rule-relative-links`' (in the markdownlint-cli2 hook), and the licence headers are
+make-common's `check-license-headers` hook's, from each repository's own `.license-headers.conf`. A
+pin outside the Rust presets is a `PinSource` with the project's own pattern, held by `one_value`.
 
 | Module | What it checks |
 | --- | --- |
