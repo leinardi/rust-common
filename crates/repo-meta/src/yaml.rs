@@ -289,10 +289,10 @@ mod tests {
     #[test]
     fn scalars_at_the_edges() {
         for (source, want) in [
-            ("a: nUlL", "{\"a\":null}"),
-            ("a: 123456789012345678901", "{\"a\":1.2345678901234568e+20}"),
-            ("a: !int \"5\"", "{\"a\":5}"),
-            ("a: !!null x", "{\"a\":null}"),
+            ("a: nUlL", "{\"a\":\"nUlL\"}"),
+            ("a: 123456789012345678901", "refused"),
+            ("a: !int \"5\"", "{\"a\":\"5\"}"),
+            ("a: !!null x", "refused"),
         ] {
             assert_eq!(reads(source), want, "{source:?}");
         }
