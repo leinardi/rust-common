@@ -54,7 +54,7 @@ came from, and the caller walks its own schema over it.
 | Item | What it is |
 | --- | --- |
 | `Raw`, `Node`, `Map`, `Origin`, `Location` | the untyped tree; a node's origin is the file's line and column or the environment variable that set it; `Raw` displays in the shape of Go's `fmt.Sprint` of the decoded YAML (floats as `f64` `Display`) |
-| `yaml::parse`, `yaml::read_file`, `MissingFile`, `Booleans` | serde-saphyr with strict booleans (`true` and `false` in any case, `AnyCase`, or only yaml.v3's six spellings with `tRuE` text, `GoYamlV3`), legacy octal, duplicate keys refused and non-finite floats passed through; an empty or null file is an empty map, a non-map root an error; `YamlError` is one line with its location (`location()`); a missing file is an error (`Refused`) or an empty map (`Empty`) |
+| `yaml::parse`, `yaml::read_file`, `MissingFile` | serde-saphyr with strict booleans (yaml.v3's six spellings of `true` and `false`; `tRuE` and `yes` are text), legacy octal (`08` is text), duplicate keys refused and non-finite floats passed through; an empty or null file is an empty map, a non-map root an error; `YamlError` is one line with its location (`location()`); a missing file is an error (`Refused`) or an empty map (`Empty`) |
 | `merge`, `insert_path`, `null_keys` | koanf's merge (maps key by key, anything else replaced), a value set at a path, and every null with its path (`a.b`, `a.list[2]`) |
 | `EnvOverlay`, `Overlay`, `EnvVar` | `<PREFIX>A<SEP>B` to the path `a.b`, checked against the caller's known paths before insertion; the unknown and ignored variables come back as data. Parameters: `Unseparated` (`Ignored` or `Mapped`), `map_paths` (the next segment keeps its case, as Go's `envKey`), `lists` with a `ListSplit::new` (separator, `ItemTrim`, `EmptyValue`); the predicates are `Send + Sync` |
 | `Typing` | `integer`, `number`, `boolean`, `text`, `list`, `duration` on a node, from `Typing::strict()` widened by `QuotedScalars`, `BoolSpelling` (`Exact`, `GoParseBool`), `IntegerSyntax` (`Decimal`, `GoBaseZero`), `IntegerText`, `ScalarLists` and a `DurationSyntax`; `TypeError` |
@@ -63,10 +63,11 @@ came from, and the caller walks its own schema over it.
 | `Problem`, `Source`, `Problems` | a path, its source (file and location, file, variable, secret file, missing) and the caller's message; the collector sorts stably by path |
 | `text` | `quote`, `float` and `duration`, how a value is written in a message |
 
-It depends on `serde-saphyr` (`deserialize`), pinned at `=2.0.0` (under 2.1 the mixed-case
-boolean rules change), and `granit-parser`, the parser serde-saphyr reads events from, held exactly
-at `=2.2.0` so it moves only by a bump of that pin (runhold's granit-built compose scanner pins
-the same version), `serde_core`, `jiff` (`std`) and `thiserror`.
+It depends on `serde-saphyr` (`deserialize`), pinned at `=3.2.0` because it decides what a user's
+file reads as (`crates/config-layer/tests/yaml_values.rs` holds the rows), and `granit-parser`, the
+parser serde-saphyr reads events from, held exactly at `=3.1.1` so it moves only by a bump of that
+pin (runhold's granit-built compose scanner pins the same version), `serde_core`, `jiff` (`std`) and
+`thiserror`.
 
 ### docker-client
 

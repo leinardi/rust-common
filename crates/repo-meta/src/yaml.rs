@@ -225,4 +225,76 @@ mod tests {
         assert!(parse("x.yaml", "a: [\n").is_err());
         assert_eq!(scalar_text(&serde_json::Value::Null), "<nil>");
     }
+    fn reads(source: &str) -> String {
+        parse("x.yaml", source).map_or_else(|_| "refused".to_owned(), |value| value.to_string())
+    }
+
+    /// What the checks' files are read as: a quoted or block scalar is text, `yes` and `on` are
+    /// booleans as values and text as keys, a leading zero is decimal.
+    #[test]
+    fn scalars_as_the_checks_read_them() {
+        for (source, want) in [
+            ("a: 1.10", "{\"a\":1.1}"),
+            ("a: \"1.10\"", "{\"a\":\"1.10\"}"),
+            ("a: 08", "{\"a\":8.0}"),
+            ("a: 010", "{\"a\":10.0}"),
+            ("a: 0755", "{\"a\":755.0}"),
+            ("a: 0x1F", "{\"a\":31}"),
+            ("a: 1_000", "{\"a\":1000}"),
+            ("a: \"8080\"", "{\"a\":\"8080\"}"),
+            ("a: |\n  8080\n", "{\"a\":\"8080\\n\"}"),
+            ("a: |\n  true\n", "{\"a\":\"true\\n\"}"),
+            ("a: >-\n  1.98\n", "{\"a\":\"1.98\"}"),
+            ("a: true", "{\"a\":true}"),
+            ("a: tRuE", "{\"a\":true}"),
+            ("a: yes", "{\"a\":true}"),
+            ("a: on", "{\"a\":true}"),
+            ("a: off", "{\"a\":false}"),
+            ("a: n", "{\"a\":false}"),
+            ("a: \"on\"", "{\"a\":\"on\"}"),
+            ("on:\n  push:\n", "{\"on\":{\"push\":null}}"),
+            ("true: 1", "{\"true\":1}"),
+            ("1: 2", "{\"1\":2}"),
+            ("a:", "{\"a\":null}"),
+            ("a: ~", "{\"a\":null}"),
+            ("a: \"null\"", "{\"a\":\"null\"}"),
+            ("a: 12345678901234567890", "{\"a\":12345678901234567890}"),
+            (
+                "a: 0123456789012345678901234567890123456789",
+                "{\"a\":1.2345678901234568e+38}",
+            ),
+            ("a: 1e3", "{\"a\":1000.0}"),
+            ("a: 2026-12-25", "{\"a\":\"2026-12-25\"}"),
+            ("a: 12:30", "{\"a\":\"12:30\"}"),
+            ("a: 0 4 * * 1", "{\"a\":\"0 4 * * 1\"}"),
+            ("a: .inf", "refused"),
+            ("a: !!str 5", "{\"a\":\"5\"}"),
+            ("a: !!int \"5\"", "{\"a\":5}"),
+            ("a: !x \"5\"", "{\"a\":\"5\"}"),
+            ("a: &x [1]\nb: *x", "{\"a\":[1],\"b\":[1]}"),
+            (
+                "a: &x {b: 1}\nc:\n  <<: *x",
+                "{\"a\":{\"b\":1},\"c\":{\"b\":1}}",
+            ),
+            ("a: 1\na: 2", "refused"),
+            ("", "null"),
+            ("# c\n", "null"),
+            ("a: 1\n---\nb: 2\n", "refused"),
+        ] {
+            assert_eq!(reads(source), want, "{source:?}");
+        }
+    }
+
+    /// Spellings no workflow writes, kept here to see a parser move change them.
+    #[test]
+    fn scalars_at_the_edges() {
+        for (source, want) in [
+            ("a: nUlL", "{\"a\":\"nUlL\"}"),
+            ("a: 123456789012345678901", "refused"),
+            ("a: !int \"5\"", "{\"a\":\"5\"}"),
+            ("a: !!null x", "refused"),
+        ] {
+            assert_eq!(reads(source), want, "{source:?}");
+        }
+    }
 }
