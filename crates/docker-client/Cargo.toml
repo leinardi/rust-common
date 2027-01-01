@@ -52,7 +52,7 @@ test-util = ["tokio/net", "tokio/io-util"]
 [dependencies]
 # The Docker SDK: the unix socket only (pipe); `tcp` and `tls` add its http and ssl. The version is
 # pinned as testenv-core and the consumers pin it.
-bollard = { version = "=0.21.1", default-features = false, features = ["pipe"] }
+bollard = { version = "=0.22.0", default-features = false, features = ["pipe"] }
 # The User-Agent header value that bollard's request modifier inserts.
 http = "1.5.0"
 # Stream and StreamExt for the pump.
