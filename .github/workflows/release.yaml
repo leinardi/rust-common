@@ -42,7 +42,7 @@ jobs:
       contents: write
       pull-requests: write
       actions: write
-    uses: leinardi/gh-reusable-workflows/.github/workflows/version-bump-pr.yaml@2635363c6cdbba761accc2a3d4a756787d1f911d # v1.8.0
+    uses: leinardi/gh-reusable-workflows/.github/workflows/version-bump-pr.yaml@4e91d9eec88afd8a3cfea574186010656b820b93 # v1.9.0
     with:
       version: ${{ inputs.version }}
       dry_run: ${{ inputs.dry_run }}
@@ -57,7 +57,7 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
-    uses: leinardi/gh-reusable-workflows/.github/workflows/release-on-merge.yaml@2635363c6cdbba761accc2a3d4a756787d1f911d # v1.8.0
+    uses: leinardi/gh-reusable-workflows/.github/workflows/release-on-merge.yaml@4e91d9eec88afd8a3cfea574186010656b820b93 # v1.9.0
     with:
       version_command: python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
       allowed_files: Cargo.toml Cargo.lock
@@ -81,7 +81,7 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - name: Set up cargo-deny
-        uses: leinardi/gh-composite-actions/setup-cargo-deny@653088eb158889f64905968d2a1a11d42436d5f4 # v1.6.0
+        uses: leinardi/gh-composite-actions/setup-cargo-deny@1c38d6a64dcdb4b0063f6cb3ced9721ed9022541 # v1.6.1
 
       - name: Check the Rust dependencies with cargo-deny
         run: make rust-deny
@@ -93,6 +93,6 @@ jobs:
     if: needs.release.outputs.release == 'true'
     permissions:
       contents: write
-    uses: leinardi/gh-reusable-workflows/.github/workflows/simple-tag-and-release.yaml@2635363c6cdbba761accc2a3d4a756787d1f911d # v1.8.0
+    uses: leinardi/gh-reusable-workflows/.github/workflows/simple-tag-and-release.yaml@4e91d9eec88afd8a3cfea574186010656b820b93 # v1.9.0
     with:
       version: ${{ needs.release.outputs.tag }}
