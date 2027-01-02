@@ -14,9 +14,9 @@
 //! A command run in a running container: created, started with its standard streams as one
 //! bidirectional connection, its TTY resized, and inspected for its exit code.
 //!
-//! Every call goes over docker-client's own connection, not bollard's: bollard's exec start reads
-//! a TTY session through its framing guess (a chunk starting with `\x01` is taken for a header),
-//! its resize takes an `i32` where moby's Go client sends a `uint` (the engine reads a `u32`), and its create body leaves
+//! Every call goes over docker-client's own connection, not bollard's: bollard's exec start splits
+//! the output itself, by the answer's content type, and returns two halves rather than one
+//! connection; its resize takes an `i32` where moby's Go client sends a `uint` (the engine reads a `u32`), and its create body leaves
 //! out the fields moby's writes. The request bodies here are the ones moby's Go client writes,
 //! byte for byte, and the IDs go into the path escaped as moby's client escapes them, so an ID
 //! with `?`, `#`, `%` or a space names that ID rather than another endpoint.

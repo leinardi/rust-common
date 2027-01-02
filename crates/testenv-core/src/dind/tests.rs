@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 
-use super::{KEEP_VALUE, Names, OnFailure, Spec, Teardown, poll_until};
+use super::{KEEP_VALUE, Names, Node, NodeRole, OnFailure, Spec, Teardown, poll_until};
 use crate::context::Context;
 use crate::envid::EnvIds;
 use crate::redact::Logger;
@@ -141,6 +141,40 @@ fn recording() -> (Logger, Arc<Mutex<Vec<String>>>) {
             .push(line.to_owned());
     });
     (logger, lines)
+}
+
+/// A node's client speaks plain HTTP to the node's address and sends no API version, so a daemon
+/// older than bollard's default answers it.
+#[tokio::test]
+async fn a_node_s_client_sends_no_api_version() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_port = listener.local_addr().unwrap().port();
+    let node = Node {
+        name: "n".to_owned(),
+        container_id: "c".to_owned(),
+        hostname: "n".to_owned(),
+        role: NodeRole::Manager,
+        swarm_node_id: String::new(),
+        host_port,
+        docker_host: format!("tcp://127.0.0.1:{host_port}"),
+        bridge_ip: String::new(),
+    };
+    let daemon = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        stream.write_all(answer).await.unwrap();
+        String::from_utf8(head).unwrap()
+    };
+    let client = node.client().unwrap();
+    let (head, info) = tokio::join!(daemon, client.info());
+    info.unwrap();
+    assert!(head.starts_with("GET /info HTTP/1.1\r\n"), "{head}");
 }
 
 fn teardown(keep: OnFailure, log: Logger) -> Teardown {

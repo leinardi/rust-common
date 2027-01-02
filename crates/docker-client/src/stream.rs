@@ -22,9 +22,9 @@
 //! same endpoint the [`Config`] describes, with the same `User-Agent` and API version prefix, and
 //! returns once the headers are in.
 //!
-//! A TLS endpoint (`tls` feature) is spoken to with rustls on the material bollard's ssl path
-//! trusts and presents: the system roots plus `ca.pem`, and `cert.pem` and `key.pem` from the
-//! config's certificate directory, so bollard's calls and these accept the same engines.
+//! A TLS endpoint (`tls` feature) is spoken to with the same rustls settings as the client's own
+//! calls (`transport::client_config`): trusting `ca.pem` alone and presenting `cert.pem` and
+//! `key.pem`, all from the config's certificate directory, so both accept the same engines.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -583,10 +583,8 @@ async fn exchange(
     match target {
         #[cfg(feature = "tls")]
         Target::Tls { addr, certs } => {
-            let certs = certs.clone();
-            let connector = tokio::task::spawn_blocking(move || tls_connector(&certs))
-                .await
-                .map_err(|error| failure(error.to_string()))??;
+            let tls = crate::transport::load_client_config(certs.clone()).await?;
+            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls));
             let name = rustls_pki_types::ServerName::try_from(host_of(addr).to_owned())
                 .map_err(|error| failure(format!("TLS server name {addr:?}: {error}")))?;
             let stream = connect_tcp(config.daemon_host(), addr).await?;
@@ -670,47 +668,6 @@ pub(crate) fn failure(message: String) -> BollardError {
 fn host_of(addr: &str) -> &str {
     let host = addr.rsplit_once(':').map_or(addr, |(host, _port)| host);
     host.trim_start_matches('[').trim_end_matches(']')
-}
-
-/// The TLS client for `certs`, trusting what bollard's ssl path trusts so that its calls and the
-/// streaming ones accept the same engines: the system roots (a root store that fails to load is
-/// an error, as there) plus `ca.pem` to verify the engine, `cert.pem` and `key.pem` to present.
-#[cfg(feature = "tls")]
-fn tls_connector(certs: &std::path::Path) -> Result<tokio_rustls::TlsConnector, BollardError> {
-    use rustls_pki_types::pem::PemObject as _;
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-
-    let chain = |name: &str| -> Result<Vec<CertificateDer<'static>>, BollardError> {
-        let path = certs.join(name);
-        CertificateDer::pem_file_iter(&path)
-            .and_then(Iterator::collect)
-            .map_err(|error| failure(format!("{}: {error}", path.display())))
-    };
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    if let Some(error) = native.errors.first() {
-        return Err(failure(format!("the system root certificates: {error}")));
-    }
-    for root in native.certs {
-        roots
-            .add(root)
-            .map_err(|error| failure(format!("a system root certificate: {error}")))?;
-    }
-    roots.add_parsable_certificates(chain("ca.pem")?);
-    let key_path = certs.join("key.pem");
-    let key = PrivateKeyDer::from_pem_file(&key_path)
-        .map_err(|error| failure(format!("{}: {error}", key_path.display())))?;
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| failure(error.to_string()))?
-    .with_root_certificates(roots)
-    .with_client_auth_cert(chain("cert.pem")?, key)
-    .map_err(|error| failure(error.to_string()))?;
-    Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        config,
-    )))
 }
 
 /// A TCP connection to `addr` with keepalive on (15 seconds idle and apart, nine probes where the

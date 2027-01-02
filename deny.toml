@@ -53,20 +53,33 @@ allow = [
     # zerotrie, zerofrom; Unicode-3.0) under testenv-core's `bollard`: bollard -> url -> idna, as in
     # swarm-scheduler-exporter's and swarm-device-access's graphs.
     "Unicode-3.0",
-    # ring (Apache-2.0 AND ISC), rustls-webpki (ISC) and untrusted (ISC), under docker-client's
-    # `tls` (rustls and tokio-rustls on ring), as in swarm-scheduler-exporter's deny.toml. No
-    # webpki-roots (CDLA-Permissive-2.0): Docker TLS trusts the system pool and the user's ca.pem.
+    # aws-lc-rs (ISC AND (Apache-2.0 OR ISC)), aws-lc-sys (ISC, Apache-2.0, MIT and BSD-3-Clause,
+    # all of them), rustls-webpki (ISC) and untrusted (ISC), under docker-client's `tls` and
+    # testenv-core's `bollard-ssl` (rustls on aws-lc-rs).
     "ISC",
-    # subtle, under rustls; encoding_rs ((Apache-2.0 OR MIT) AND BSD-3-Clause), under repo-meta's
+    # subtle, under rustls; aws-lc-sys, as above; encoding_rs ((Apache-2.0 OR MIT) AND BSD-3-Clause), under repo-meta's
     # serde-saphyr.
     "BSD-3-Clause",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    # Mozilla's root certificates, as data, under testenv-core's `bollard-ssl`: bollard's TLS brings
+    # in rustls-platform-verifier, which uses them on wasm32 only (the check reads every target).
+    # Nothing here trusts them: a daemon is verified through ca.pem alone. An exception, not an
+    # allowed licence, so that it covers this crate alone.
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+    # Two providers in one graph make rustls's implicit default panic (README, The cryptography
+    # provider). Cargo.lock lists ring, an optional dependency of rustls-webpki; the ban reads the
+    # features and fails only once something turns it on.
+    { name = "ring", reason = "rustls runs on aws-lc-rs: ring has no post-quantum key exchange" },
+]
 
 [sources]
 # crates.io only. A consumer's deny.toml allows this repository as a git source; this one needs no

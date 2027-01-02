@@ -17,14 +17,12 @@
 //! the unix connection with a whole-second header timeout).
 
 use std::num::NonZeroUsize;
-use std::str::FromStr;
 use std::time::Duration;
 
 use bollard::errors::Error as BollardError;
-use bollard::{API_DEFAULT_VERSION, ClientVersion, Docker};
+use bollard::{ClientVersion, Docker};
 use http::HeaderValue;
 use http::header::USER_AGENT;
-use http::uri::{PathAndQuery, Uri};
 
 use crate::error::Error;
 
@@ -42,7 +40,8 @@ pub enum ConnectError {
     /// The setting needs a cargo feature this build lacks (`tcp`, `tls`).
     #[error("{0} is not supported by this build")]
     Unsupported(&'static str),
-    /// bollard refused to build the client (a certificate that cannot be read).
+    /// The client was refused: a `ca.pem`, `cert.pem` or `key.pem` that is missing or cannot be
+    /// read, named in the text.
     #[error(transparent)]
     Client(#[from] BollardError),
     /// The unix socket of the daemon at `host` does not exist or cannot be reached through its
@@ -134,7 +133,8 @@ impl Config {
     ///
     /// A `tcp://` host is spoken to over TLS when `DOCKER_TLS_VERIFY` is set to anything
     /// non-empty, `0` included, as moby does; TLS then reads its `key.pem`, `cert.pem` and
-    /// `ca.pem` from `DOCKER_CERT_PATH`, or `$HOME/.docker` when that is unset, as moby does. A
+    /// `ca.pem` from `DOCKER_CERT_PATH`, or `$HOME/.docker` when that is unset, as moby does, and
+    /// trusts `ca.pem` alone, not the system's roots: [`connect`] refuses a directory without one. A
     /// unix host ignores both. Without `DOCKER_TLS_VERIFY`, a `tcp://` host is plain TCP and
     /// `DOCKER_CERT_PATH` is ignored, as moby does. An `http://` host with `DOCKER_TLS_VERIFY`
     /// set is refused, the two contradicting each other; `https://` is always TLS. An empty variable counts as unset.
@@ -208,7 +208,8 @@ impl Config {
     }
 
     /// The `User-Agent` of every request, through bollard's request modifier (which bollard's
-    /// builders have no setter for).
+    /// builders have no setter for). bollard keeps one modifier per client, so a program that
+    /// installs its own replaces this one.
     #[must_use]
     pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
@@ -253,114 +254,69 @@ impl Config {
 
 /// Builds the client for `config`. Nothing is sent until the first call.
 ///
+/// The requests carry the version `config` fixes or [`negotiate`] recorded in it, else none. Settle
+/// one with [`negotiate`], not with bollard's `negotiate_version` on this client: over TCP and TLS
+/// that one leaves the requests unversioned when it settles on bollard's default.
+///
 /// # Errors
 ///
 /// [`ConnectError::Invalid`] for a `User-Agent` no header can carry, [`ConnectError::Dial`] for a
 /// unix socket that does not exist or sits behind a closed directory (worded as moby's client words that dial, naming
-/// [`Config::daemon_host`]), [`ConnectError::Client`] when bollard refuses otherwise (a
-/// certificate it cannot read).
+/// [`Config::daemon_host`]), [`ConnectError::Client`] for a TLS file that is
+/// missing or cannot be read.
 pub fn connect(config: Config) -> Result<Docker, ConnectError> {
     let seconds = config
         .header_timeout
         .map_or(DEFAULT_HEADER_SECS, |timeout| timeout.as_secs().max(1));
-    // The modifier follows `sent_version`, so a client built from a negotiated config keeps
-    // sending the negotiated version, as its streaming calls do.
-    let fixed = sent_version(&config);
-    let version = config.api_version.as_ref().unwrap_or(API_DEFAULT_VERSION);
+    let version = sent_version(&config);
     let docker = match config.endpoint {
-        Endpoint::Unix(path) => {
-            Docker::connect_with_unix(&path, seconds, version).map_err(|error| {
-                if !matches!(error, BollardError::SocketNotFoundError(_)) {
-                    return ConnectError::Client(error);
-                }
-                // bollard checks that the path exists; moby dials it at the first call, which
-                // fails as the path's lookup does (permission denied behind a closed directory).
-                ConnectError::Dial {
-                    host: config.host.clone(),
-                    source: std::io::Error::new(
-                        std::fs::metadata(&path)
-                            .err()
-                            .map_or(std::io::ErrorKind::NotFound, |lookup| lookup.kind()),
-                        error,
-                    ),
-                }
-            })?
-        }
+        Endpoint::Unix(path) => unix(&path, seconds, version).map_err(|error| {
+            if !matches!(error, BollardError::SocketNotFoundError(_)) {
+                return ConnectError::Client(error);
+            }
+            // bollard checks that the path exists; moby dials it at the first call, which
+            // fails as the path's lookup does (permission denied behind a closed directory).
+            ConnectError::Dial {
+                host: config.host.clone(),
+                source: std::io::Error::new(
+                    std::fs::metadata(&path)
+                        .err()
+                        .map_or(std::io::ErrorKind::NotFound, |lookup| lookup.kind()),
+                    error,
+                ),
+            }
+        })?,
         #[cfg(feature = "tcp")]
-        Endpoint::Tcp(addr) => Docker::connect_with_http(&addr, seconds, version)?,
+        Endpoint::Tcp(addr) => crate::transport::tcp(&addr, seconds, version)?,
         #[cfg(feature = "tls")]
-        Endpoint::Tls { addr, certs } => Docker::connect_with_ssl(
-            &addr,
-            &certs.join("key.pem"),
-            &certs.join("cert.pem"),
-            &certs.join("ca.pem"),
-            seconds,
-            version,
-        )?,
+        Endpoint::Tls { addr, certs } => crate::transport::tls(&addr, certs, seconds, version)?,
     };
-    let user_agent = parse_user_agent(config.user_agent.as_deref())?;
-    Ok(with_modifier(docker, user_agent, fixed))
+    let Some(user_agent) = parse_user_agent(config.user_agent.as_deref())? else {
+        return Ok(docker);
+    };
+    Ok(docker.with_request_modifier(move |mut request| {
+        request.headers_mut().insert(USER_AGENT, user_agent.clone());
+        request
+    }))
 }
 
-/// The API version the requests of a client carry, the one rule for bollard's calls (the request
-/// modifier) and for the header-awaiting streaming calls: the version `config` fixes; else the
-/// version [`negotiate`] settled on, even when it is bollard's default; else none (before any
+/// bollard's client for the socket at `path`, its requests under `version`, or unversioned for
+/// `None`: bollard pins any version a constructor is given, and `connect_with_host` is the one
+/// that takes a path and no version (it reads nothing from the environment for a unix host).
+fn unix(path: &str, seconds: u64, version: Option<ClientVersion>) -> Result<Docker, BollardError> {
+    match version {
+        Some(version) => Docker::connect_with_unix(path, seconds, &version),
+        None => Docker::connect_with_host(&format!("unix://{path}"))
+            .map(|docker| docker.with_timeout(Duration::from_secs(seconds))),
+    }
+}
+
+/// The API version the requests of a client carry, the one rule for bollard's calls (the version
+/// [`connect`] pins) and for the header-awaiting streaming calls: the version `config` fixes; else
+/// the version [`negotiate`] settled on, even when it is bollard's default; else none (before any
 /// negotiation), the engine's newest API.
 pub(crate) fn sent_version(config: &Config) -> Option<ClientVersion> {
     config.api_version.or(config.negotiated)
-}
-
-/// Installs the request modifier on `docker`, replacing any earlier one (bollard keeps a single
-/// modifier per client), so the version and user agent it carries belong to that client alone.
-///
-/// bollard builds every URL as `/v<version>` + path and then joins the absolute path onto it,
-/// which replaces the prefix, so each request leaves unversioned. This puts it back.
-fn with_modifier(
-    docker: Docker,
-    user_agent: Option<HeaderValue>,
-    version: Option<ClientVersion>,
-) -> Docker {
-    docker.with_request_modifier(move |mut request| {
-        if let Some(value) = &user_agent {
-            request.headers_mut().insert(USER_AGENT, value.clone());
-        }
-        if let Some(version) = version
-            && let Some(uri) = versioned(request.uri(), version)
-        {
-            *request.uri_mut() = uri;
-        }
-        request
-    })
-}
-
-/// `uri` with `/v<major>.<minor>` in front of its path, or `None` when it has the prefix already
-/// (or cannot be rebuilt, which leaves the request as bollard made it).
-pub(crate) fn versioned(uri: &Uri, version: ClientVersion) -> Option<Uri> {
-    if has_version_prefix(uri.path()) {
-        return None;
-    }
-    let target = format!(
-        "/v{}.{}{}",
-        version.major_version,
-        version.minor_version,
-        uri.path_and_query().map_or("/", PathAndQuery::as_str)
-    );
-    let mut parts = uri.clone().into_parts();
-    parts.path_and_query = Some(PathAndQuery::from_str(&target).ok()?);
-    Uri::from_parts(parts).ok()
-}
-
-/// Whether `path` starts with `/v<digits>.<digits>/` (or is exactly that).
-fn has_version_prefix(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/v") else {
-        return false;
-    };
-    let segment = rest.split('/').next().unwrap_or_default();
-    segment.split_once('.').is_some_and(|(major, minor)| {
-        [major, minor]
-            .iter()
-            .all(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
-    })
 }
 
 /// Settles the API version: left as it is when `config` fixed one, else lowered to the engine's
@@ -393,12 +349,13 @@ pub async fn negotiate(docker: Docker, config: &Config) -> Result<(Docker, Confi
     let mut config = config.clone();
     config.negotiated = None;
     let fresh = connect(config.clone()).map_err(Error::connect)?;
-    let docker = fresh.negotiate_version().await.map_err(Error::from)?;
-    // `connect` accepted this user agent just now, so it parses again.
-    let user_agent = parse_user_agent(config.user_agent.as_deref()).unwrap_or(None);
-    let version = docker.client_version();
-    config.negotiated = Some(version);
-    Ok((with_modifier(docker, user_agent, Some(version)), config))
+    let settled = fresh.negotiate_version().await.map_err(Error::from)?;
+    config.negotiated = Some(settled.client_version());
+    // Connected again rather than `settled` returned: over TCP and TLS `fresh`'s transport is the
+    // one for a client with no version. Nothing is sent, and `connect` stays the one place where a
+    // config becomes a client.
+    let docker = connect(config.clone()).map_err(Error::connect)?;
+    Ok((docker, config))
 }
 
 fn parse_user_agent(text: Option<&str>) -> Result<Option<HeaderValue>, ConnectError> {
@@ -413,7 +370,7 @@ fn invalid(message: String) -> ConnectError {
     ConnectError::Invalid(message)
 }
 
-fn parse_version(version: &str) -> Result<ClientVersion, ConnectError> {
+pub(crate) fn parse_version(version: &str) -> Result<ClientVersion, ConnectError> {
     let number = |text: &str| {
         (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
             .then(|| text.parse::<usize>().ok())

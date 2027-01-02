@@ -4,6 +4,7 @@
 
 - Rust 1.98: [rustup](https://rustup.rs/) installs the `1.98.1` toolchain that
   `rust-toolchain.toml` pins, with clippy and rustfmt, on the first `cargo` command
+- A C compiler (`cc`), which `aws-lc-sys`, under rustls, builds with
 - [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), for `make rust-deny`,
   `make audit-deps` and the `cargo-deny` hook (`cargo install --locked cargo-deny`)
 - [`pre-commit`](https://pre-commit.com/): install the hooks once with `make pre-commit-install`. It

@@ -30,7 +30,7 @@ required-features = ["dind"]
 [features]
 # bollard's TLS, for a suite that speaks it to its daemons through the re-exported bollard
 # (swarm-scheduler-exporter's and runhold's testenv), so the suite does not declare bollard itself.
-bollard-ssl = ["bollard", "bollard/ssl"]
+bollard-ssl = ["bollard", "bollard/aws-lc-rs"]
 # Go's context and testing packages on tokio, for an async `harness = false` suite
 # (swarm-scheduler-exporter's and swarm-device-access's): TestHandle (its temp_dir on tempfile),
 # Outcome, Suite, and the runner skeleton (--run, the suite deadline, SIGINT and SIGTERM, the
@@ -43,8 +43,8 @@ sync = ["dep:tempfile"]
 # logs its decisions through the redacting logger, and its calls run under a context.
 bollard = ["async", "redact", "dep:bollard", "dep:rustix"]
 # A Docker Swarm of DinD nodes on the host daemon, for a suite's integration tests: up, down, the
-# nodes' clients over plain HTTP (bollard's http), the keep-aware sweep, and poll_until.
-dind = ["async", "bollard", "bollard/http", "dep:futures-util"]
+# nodes' clients over plain HTTP (docker-client's tcp), the keep-aware sweep, and poll_until.
+dind = ["async", "bollard", "dep:docker-client", "docker-client/tcp", "dep:futures-util"]
 # The harness's log with secrets redacted, on plain strings (no logging crate): Secret, redact_env,
 # Log and Logger.
 redact = []
@@ -66,10 +66,13 @@ tokio-util = { version = "0.7.20", default-features = false, optional = true }
 # Go's t.TempDir for both runners.
 tempfile = { version = "3.27.0", optional = true }
 # The Docker SDK for the harness's own host calls: the unix socket only (pipe). The dind feature
-# adds bollard's http, for the nodes' daemons over plain TCP; a suite that speaks TLS to its nodes
-# enables `bollard-ssl` (bollard's ssl) instead of declaring bollard itself, and takes it through
-# the re-export. The version is pinned as the consumers pin it.
-bollard = { version = "=0.21.1", default-features = false, features = ["pipe"], optional = true }
+# adds bollard's http (through docker-client), for the nodes' daemons over plain TCP; a suite that
+# speaks TLS to its nodes enables `bollard-ssl` (bollard's aws-lc-rs) instead of declaring bollard
+# itself, and takes it through the re-export. The version is pinned as the consumers pin it.
+bollard = { version = "=0.22.0", default-features = false, features = ["pipe"], optional = true }
+# The nodes' clients (dind): bollard sending no API version over TCP, which bollard's own
+# constructors do not offer without reading the environment.
+docker-client = { path = "../docker-client", optional = true }
 # The image pull's progress stream (dind).
 futures-util = { version = "0.3.34", default-features = false, optional = true }
 # kill(pid, 0) for the sweep's liveness check, without unsafe code.
