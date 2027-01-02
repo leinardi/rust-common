@@ -17,9 +17,8 @@
 //! The engine multiplexes a stream that has no TTY: each piece is an 8-byte header (the stream's
 //! byte, three zero bytes, the payload's length as a big-endian `u32`) and the payload. A TTY
 //! stream is raw bytes. Only the caller knows which it reads, from the TTY flag it set (moby's Go
-//! client decides it the same way); bollard guesses from the first byte of each chunk, which a TTY
-//! session or a log line starting with `\x01` defeats. So the framing here is a parameter, never
-//! a guess.
+//! client decides it the same way), and the bytes do not say: a TTY session or a log line may start
+//! with `\x01` too. So the framing here is a parameter, never a guess.
 //!
 //! [`Framing::Multiplexed`] reads as moby's `stdcopy.StdCopy` does:
 //!

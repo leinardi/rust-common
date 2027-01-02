@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bollard::{API_DEFAULT_VERSION, Docker};
+use bollard::Docker;
 use jiff::Timestamp;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixListener;
@@ -108,7 +108,8 @@ fn answer(method: &str, target: &str, labels: &str) -> (u16, String) {
     }
 }
 
-/// A fake daemon serving `labels` (the JSON of the containers' listing) on a fresh socket.
+/// A fake daemon serving `labels` (the JSON of the containers' listing) on a fresh socket, and its
+/// client, unversioned as the suites' own host clients are (bollard's `*_defaults` constructors).
 fn daemon(labels: String) -> (Docker, Wire, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("docker.sock");
@@ -158,8 +159,7 @@ fn daemon(labels: String) -> (Docker, Wire, tempfile::TempDir) {
             });
         }
     });
-    let client =
-        Docker::connect_with_unix(&socket.to_string_lossy(), 120, API_DEFAULT_VERSION).unwrap();
+    let client = Docker::connect_with_host(&format!("unix://{}", socket.display())).unwrap();
     (client, wire, dir)
 }
 
@@ -426,8 +426,7 @@ async fn a_missing_daemon_fails_the_listings() {
     let socket = dir.path().join("closed.sock");
     // A socket nobody listens on any more: every connection is refused.
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    let client =
-        Docker::connect_with_unix(&socket.to_string_lossy(), 120, API_DEFAULT_VERSION).unwrap();
+    let client = Docker::connect_with_host(&format!("unix://{}", socket.display())).unwrap();
     let error = SSE
         .cleanup(&Context::background(), &client, "old")
         .await

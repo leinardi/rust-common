@@ -40,6 +40,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bollard::Docker;
@@ -49,9 +50,10 @@ use bollard::models::{
     NodeState, PortBinding, SwarmInitRequest, SwarmJoinRequest,
 };
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptions, InspectContainerOptions, ListNodesOptions,
-    StartContainerOptions,
+    CreateContainerOptions, CreateImageOptions, InspectContainerOptions, InspectImageOptions,
+    ListNodesOptions, StartContainerOptions,
 };
+use docker_client::{Config, Limits};
 use futures_util::StreamExt as _;
 use jiff::Timestamp;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -76,6 +78,13 @@ const SWARM_OP_TIMEOUT: Duration = Duration::from_secs(90);
 pub const IMAGE_TRANSFER_TIMEOUT: Duration = Duration::from_mins(5);
 /// Bounds the removal of a failed bring-up.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_mins(2);
+/// docker-client asks for these on every client. They bound its own calls, and a node's client is
+/// only ever given to bollard's.
+const NODE_LIMITS: Limits = Limits {
+    response_body: NonZeroUsize::MIN,
+    event_record: NonZeroUsize::MIN,
+    output_frame: NonZeroUsize::MIN,
+};
 /// The value of the keep label on a kept run's resources, the one the keep-aware sweep reads.
 pub const KEEP_VALUE: &str = "true";
 
@@ -236,18 +245,20 @@ pub struct Node {
 impl Node {
     /// A client for the node's daemon, over plain HTTP. It is built from the node's address
     /// alone, never from the environment, so a `DOCKER_*` variable in the caller's shell (TLS, a
-    /// context) cannot redirect or break it. Its requests are unversioned (bollard drops the
-    /// prefix), so the daemon serves each at its own API version.
+    /// context) cannot redirect or break it. Its requests are unversioned, so
+    /// the daemon serves each at its own API version, and a node older than bollard's default
+    /// answers.
     ///
     /// # Errors
     ///
     /// The address is not one bollard can dial.
     pub fn client(&self) -> Result<Docker, Error> {
-        Docker::connect_with_http(
-            &self.docker_host,
-            IMAGE_TRANSFER_TIMEOUT.as_secs(),
-            bollard::API_DEFAULT_VERSION,
+        Config::from_env(
+            |name| (name == "DOCKER_HOST").then(|| self.docker_host.clone()),
+            NODE_LIMITS,
         )
+        .map(|config| config.response_header_timeout(IMAGE_TRANSFER_TIMEOUT))
+        .and_then(docker_client::connect)
         .map_err(|error| {
             Error::new(format!(
                 "create Docker client for node {:?}: {error}",
@@ -821,10 +832,10 @@ async fn join_workers(
             ctx,
             SWARM_OP_TIMEOUT,
             client.join_swarm(SwarmJoinRequest {
-                listen_addr: Some(format!("0.0.0.0:{SWARM_MANAGE_PORT}")),
+                listen_addr: format!("0.0.0.0:{SWARM_MANAGE_PORT}"),
                 advertise_addr: Some(worker.bridge_ip.clone()),
-                remote_addrs: Some(vec![remote_addr.clone()]),
-                join_token: Some(worker_token.to_owned()),
+                remote_addrs: vec![remote_addr.clone()],
+                join_token: worker_token.to_owned(),
                 ..SwarmJoinRequest::default()
             }),
         )
@@ -890,7 +901,8 @@ pub async fn ensure_host_image(
     image_ref: &str,
     log: &Logger,
 ) -> Result<(), Error> {
-    match with_timeout(ctx, OP_TIMEOUT, host_client.inspect_image(image_ref)).await {
+    let inspect = host_client.inspect_image(image_ref, None::<InspectImageOptions>);
+    match with_timeout(ctx, OP_TIMEOUT, inspect).await {
         Ok(_) => return Ok(()),
         Err(error) if !error.is_not_found() => {
             return Err(Error::new(format!(

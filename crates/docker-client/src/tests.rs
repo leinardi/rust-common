@@ -1222,24 +1222,106 @@ async fn renegotiating_asks_the_version_unversioned_again() {
     assert_eq!(again, negotiated);
 }
 
-#[test]
-fn a_version_prefix_is_added_once_and_the_query_kept() {
-    use crate::config::versioned;
-    let version = bollard::ClientVersion {
-        major_version: 1,
-        minor_version: 44,
+/// Two clones of one client, negotiated at different engine versions: a clone taken before a
+/// negotiation stays unversioned, one taken after it keeps the version it was cloned with, and a
+/// later negotiation moves only the client it returns.
+#[tokio::test]
+async fn clones_of_a_client_keep_the_version_they_were_cloned_with() {
+    let engine = |api: &str| {
+        FakeEngine::start(&[
+            (
+                "/version",
+                Reply::ok(&format!(r#"{{"ApiVersion":"{api}"}}"#)),
+            ),
+            ("/containers/json", Reply::ok("[]")),
+        ])
+        .unwrap()
     };
-    let uri = |text: &str| text.parse::<http::Uri>().unwrap();
+    let older = engine("1.41");
+    let config = config_of(&older);
+    let open = connect(config.clone()).unwrap();
+    let (docker, negotiated) = negotiate(open.clone(), &config).await.unwrap();
+    let clone = docker.clone();
+
+    // The engine at the same path is upgraded, and the client negotiates again.
+    let socket = older.socket().to_owned();
+    let newer = engine("1.44");
+    std::fs::remove_file(&socket).unwrap();
+    std::os::unix::fs::symlink(newer.socket(), &socket).unwrap();
+    let (again, _) = negotiate(docker, &negotiated).await.unwrap();
+    for docker in [&open, &clone, &again] {
+        docker
+            .list_containers(None::<bollard::query_parameters::ListContainersOptions>)
+            .await
+            .unwrap();
+    }
     assert_eq!(
-        versioned(&uri("http://h/containers/json?all=1"), version),
-        Some(uri("http://h/v1.44/containers/json?all=1"))
+        targets(&newer),
+        [
+            "/version",
+            "/containers/json",
+            "/v1.41/containers/json",
+            "/v1.44/containers/json"
+        ]
     );
-    assert_eq!(versioned(&uri("http://h/v1.40/version"), version), None);
-    // `/volumes` starts with a `v` but is not a version.
+}
+
+/// A program's own request modifier replaces the `User-Agent`'s, not the version.
+#[tokio::test]
+async fn a_request_modifier_of_the_caller_s_leaves_the_version_alone() {
+    let engine = FakeEngine::start(&[("/containers/json", Reply::ok("[]"))]).unwrap();
+    for config in [
+        config_of(&engine),
+        config_of(&engine).api_version("1.44").unwrap(),
+    ] {
+        connect(config)
+            .unwrap()
+            .with_request_modifier(|request| request)
+            .list_containers(None::<bollard::query_parameters::ListContainersOptions>)
+            .await
+            .unwrap();
+    }
     assert_eq!(
-        versioned(&uri("http://h/volumes"), version),
-        Some(uri("http://h/v1.44/volumes"))
+        targets(&engine),
+        ["/containers/json", "/v1.44/containers/json"]
     );
+}
+
+/// The ID is escaped once on each path: by bollard for its own calls, by this crate for the
+/// streaming ones.
+#[cfg(feature = "attach")]
+#[tokio::test]
+async fn an_id_is_escaped_once_by_bollard_s_calls_and_by_the_streaming_ones() {
+    let engine = FakeEngine::start(&[]).unwrap();
+    let config = config_of(&engine).api_version("1.44").unwrap();
+    let docker = connect(config.clone()).unwrap();
+    inspect(&docker, "a b%3F").await.unwrap_err();
+    crate::attach::wait(
+        &config,
+        "a b%3F",
+        crate::attach::WaitCondition::NextExit,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    let targets = targets(&engine);
+    assert!(
+        targets[0].starts_with("/v1.44/containers/a%20b%253F/json"),
+        "{targets:?}"
+    );
+    assert!(
+        targets[1].starts_with("/v1.44/containers/a%20b%253F/wait"),
+        "{targets:?}"
+    );
+}
+
+fn targets(engine: &FakeEngine) -> Vec<String> {
+    engine
+        .requests()
+        .iter()
+        .map(|request| request.raw_path().to_owned())
+        .collect()
 }
 
 #[tokio::test]
@@ -1555,6 +1637,152 @@ async fn the_streaming_tcp_connection_has_keepalive_on() {
     assert_eq!(socket.tcp_keepalive_retries().unwrap(), 9);
 }
 
+/// bollard's calls over TCP, on the crate's transport.
+#[cfg(feature = "tcp")]
+mod tcp_tests {
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::StreamExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    type Targets = Arc<Mutex<Vec<String>>>;
+
+    fn json(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// An engine on TCP that records each request's target and answers it with what `answer`
+    /// gives for the target.
+    async fn engine(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> (Config, Targets) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("tcp://{}", listener.local_addr().unwrap());
+        let targets = Targets::default();
+        let seen = Arc::clone(&targets);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 512];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0, "closed inside the request's head");
+                    head.extend_from_slice(&chunk[..read]);
+                }
+                let head = String::from_utf8_lossy(&head);
+                let target = head.split(' ').nth(1).unwrap().to_owned();
+                let answer = answer(&target);
+                seen.lock().unwrap().push(target);
+                stream.write_all(&answer).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let config =
+            Config::from_env(env(&[("DOCKER_HOST", &host)]), crate::config::TEST_LIMITS).unwrap();
+        (config, targets)
+    }
+
+    async fn list(docker: &Docker) {
+        docker
+            .list_containers(None::<bollard::query_parameters::ListContainersOptions>)
+            .await
+            .unwrap();
+    }
+
+    /// The rule of the unix socket, whether the engine is older or newer than bollard's default.
+    #[tokio::test]
+    async fn requests_are_unversioned_until_a_version_is_settled() {
+        let default = bollard::API_DEFAULT_VERSION;
+        for (api, settled) in [("1.41", "1.41".to_owned()), ("99.0", default.to_string())] {
+            let (config, targets) = engine(move |target| {
+                if target.ends_with("/version") {
+                    json(&format!(r#"{{"ApiVersion":"{api}"}}"#))
+                } else {
+                    json("[]")
+                }
+            })
+            .await;
+            let open = connect(config.clone()).unwrap();
+            let clone = open.clone();
+            list(&open).await;
+            let (docker, negotiated) = negotiate(open, &config).await.unwrap();
+            assert_eq!(docker.client_version().to_string(), settled);
+            list(&docker).await;
+            list(&docker.clone()).await;
+            // The clone taken before the negotiation, with a modifier of the caller's.
+            list(&clone.with_request_modifier(|request| request)).await;
+            let _ = negotiate(docker, &negotiated).await.unwrap();
+            let fixed = config.api_version(&default.to_string()).unwrap();
+            list(&connect(fixed).unwrap()).await;
+
+            let versioned = format!("/v{settled}/containers/json");
+            assert_eq!(
+                *targets.lock().unwrap(),
+                [
+                    "/containers/json".to_owned(),
+                    "/version".to_owned(),
+                    versioned.clone(),
+                    versioned,
+                    "/containers/json".to_owned(),
+                    "/version".to_owned(),
+                    format!("/v{default}/containers/json"),
+                ],
+                "{api}"
+            );
+        }
+    }
+
+    /// An engine before API 1.42 announces a multiplexed exec as a raw stream. The version bollard
+    /// pinned, which an unversioned request does not carry, must not vouch for it.
+    #[tokio::test]
+    async fn an_unversioned_exec_on_an_old_engine_is_split_into_its_streams() {
+        for version in ["Api-Version: 1.41\r\n", ""] {
+            let (config, _) = engine(move |_| {
+                let mut answer = format!(
+                    "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\n\
+                     {version}Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+                )
+                .into_bytes();
+                answer.extend_from_slice(b"\x02\0\0\0\0\0\0\x03err");
+                answer
+            })
+            .await;
+            let started = connect(config)
+                .unwrap()
+                .start_exec("e", Some(bollard::exec::StartExecOptions::default()))
+                .await
+                .unwrap();
+            let bollard::exec::StartExecResults::Attached { mut output, .. } = started else {
+                panic!("the exec was started detached");
+            };
+            let first = output.next().await.unwrap().unwrap();
+            assert_eq!(
+                first,
+                bollard::container::LogOutput::StdErr {
+                    message: "err".into()
+                }
+            );
+        }
+    }
+
+    /// bollard's response-header timeout covers the transport.
+    #[tokio::test]
+    async fn a_silent_engine_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("tcp://{}", listener.local_addr().unwrap());
+        let config = Config::from_env(env(&[("DOCKER_HOST", &host)]), crate::config::TEST_LIMITS)
+            .unwrap()
+            .response_header_timeout(Duration::from_secs(1));
+        let error = inspect(&connect(config).unwrap(), "c").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout, "{error}");
+    }
+}
+
 #[cfg(feature = "tls")]
 mod tls_tests {
     use std::path::PathBuf;
@@ -1593,7 +1821,7 @@ mod tls_tests {
                 .unwrap()
                 .map(Result::unwrap),
         );
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::transport::provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             Arc::clone(&provider),
@@ -1635,6 +1863,7 @@ mod tls_tests {
                             Ok(read) => seen.extend_from_slice(&chunk[..read]),
                         }
                     }
+                    assert!(seen.starts_with(b"GET /events"), "{seen:?}");
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
                     let _ = tls.write_all(format!("{head}{EVENT_A}\n").as_bytes()).await;
                     let _ = tls.shutdown().await;
@@ -1693,5 +1922,98 @@ mod tls_tests {
             panic!("established without certificates");
         };
         assert!(error.to_string().contains("ca.pem"), "{error}");
+    }
+
+    /// A copy of the test certificates, `name` replaced by `content`, or left out for `None`.
+    fn certs_with(name: &str, content: Option<&[u8]>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["ca.pem", "cert.pem", "key.pem"] {
+            std::fs::copy(certs().join(file), dir.path().join(file)).unwrap();
+        }
+        let path = dir.path().join(name);
+        match content {
+            Some(content) => std::fs::write(path, content).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        dir
+    }
+
+    /// The first event through bollard's own call, and through this crate's.
+    async fn both_first_events(config: &Config, docker: &Docker) -> [Result<(), Error>; 2] {
+        let bollard_s = docker
+            .events(None::<bollard::query_parameters::EventsOptions>)
+            .next()
+            .await
+            .expect("bollard's stream ended without an item")
+            .map(|_| ())
+            .map_err(Error::from);
+        let own = events_established(
+            config,
+            None,
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+        )
+        .await
+        .map(|_| ());
+        [bollard_s, own]
+    }
+
+    #[tokio::test]
+    async fn both_kinds_of_call_reach_an_engine_of_ca_pem() {
+        let port = engine(false).await;
+        let config = config(port, &certs());
+        let docker = connect(config.clone()).unwrap();
+        for answer in both_first_events(&config, &docker).await {
+            answer.unwrap();
+        }
+    }
+
+    /// Both trust the same set, `ca.pem`'s, as it is at the time of the call.
+    #[tokio::test]
+    async fn both_kinds_of_call_refuse_an_engine_outside_ca_pem() {
+        let port = engine(false).await;
+        // A valid certificate that did not sign the engine's.
+        let other = std::fs::read(certs().join("cert.pem")).unwrap();
+        let dir = certs_with("ca.pem", Some(&other));
+        let config = config(port, dir.path());
+        let docker = connect(config.clone()).unwrap();
+        for answer in both_first_events(&config, &docker).await {
+            let error = answer.unwrap_err();
+            let mut text = error.to_string();
+            let mut cause = std::error::Error::source(&error);
+            while let Some(current) = cause {
+                text = format!("{text}: {current}");
+                cause = current.source();
+            }
+            assert!(text.contains("UnknownIssuer"), "{text}");
+        }
+
+        // The engine's own CA put in place: the same client accepts it, on both paths.
+        std::fs::copy(certs().join("ca.pem"), dir.path().join("ca.pem")).unwrap();
+        for answer in both_first_events(&config, &docker).await {
+            answer.unwrap();
+        }
+    }
+
+    /// As bollard's `connect_with_ssl`: no `ca.pem`, an empty one and a broken one are refused at
+    /// once, never replaced by the system's roots. A missing client certificate is, too.
+    #[test]
+    fn connect_refuses_unusable_tls_files_naming_them() {
+        let broken: &[u8] = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let ca = std::fs::read(certs().join("ca.pem")).unwrap();
+        let mixed = [ca.as_slice(), broken].concat();
+        for (name, content) in [
+            ("ca.pem", None),
+            ("ca.pem", Some(&b""[..])),
+            ("ca.pem", Some(broken)),
+            ("ca.pem", Some(&mixed)),
+            ("cert.pem", None),
+            ("key.pem", None),
+        ] {
+            let dir = certs_with(name, content);
+            let error = connect(config(1, dir.path())).unwrap_err();
+            assert!(matches!(error, ConnectError::Client(_)), "{error}");
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 }

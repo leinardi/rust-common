@@ -165,7 +165,7 @@ pub const TABLE: &[Entry] = &[
         "docker-client",
         None,
         "hyper-util",
-        Internal("TokioIo, wrapping the crate's own connections"),
+        Internal("TokioIo and the HTTP connector, on the crate's own connections"),
     ),
     entry(
         "docker-client",
@@ -189,8 +189,8 @@ pub const TABLE: &[Entry] = &[
     entry(
         "docker-client",
         Some("tls"),
-        "rustls-native-certs",
-        Internal("the system roots, read inside the crate"),
+        "hyper-rustls",
+        Internal("the TLS connector of the transport given to bollard, inside the crate"),
     ),
     entry(
         "docker-client",

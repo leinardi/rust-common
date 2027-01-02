@@ -14,9 +14,7 @@
 //! Changes sent as moby's Go client sends them: `POST` and `DELETE` with the path and the query the
 //! caller builds, under the client's version prefix.
 //!
-//! bollard's own mutations differ from moby's on the wire: its URL join drops the `/v1.xx` prefix
-//! (`Url::join` with an absolute path), so they reach the engine's newest API instead of the
-//! negotiated one; its option structs send every flag (`?v=false&force=true&link=false` where moby
+//! bollard's own mutations differ from moby's on the wire: its option structs send every flag (`?v=false&force=true&link=false` where moby
 //! sends `?force=1`); and its prune filters are lists where moby writes maps. These send what the
 //! caller wrote: an ID goes into the path through
 //! [`escape_id`](crate::raw_get::escape_id), and the query is sent as given.

@@ -54,14 +54,20 @@ allow = [
     # swarm-scheduler-exporter's and swarm-device-access's graphs.
     "Unicode-3.0",
     # ring (Apache-2.0 AND ISC), rustls-webpki (ISC) and untrusted (ISC), under docker-client's
-    # `tls` (rustls and tokio-rustls on ring), as in swarm-scheduler-exporter's deny.toml. No
-    # webpki-roots (CDLA-Permissive-2.0): Docker TLS trusts the system pool and the user's ca.pem.
+    # `tls` (rustls and tokio-rustls on ring), as in swarm-scheduler-exporter's deny.toml.
     "ISC",
     # subtle, under rustls; encoding_rs ((Apache-2.0 OR MIT) AND BSD-3-Clause), under repo-meta's
     # serde-saphyr.
     "BSD-3-Clause",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    # Mozilla's root certificates, as data, under testenv-core's `bollard-ssl`: bollard's TLS brings
+    # in rustls-platform-verifier, which uses them on wasm32 only (the check reads every target).
+    # Nothing here trusts them: a daemon is verified through ca.pem alone. An exception, not an
+    # allowed licence, so that it covers this crate alone.
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "allow"

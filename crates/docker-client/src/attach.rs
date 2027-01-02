@@ -23,8 +23,8 @@
 //! `Request.Write` also sends `Content-Length: 0` on a POST without a body; hyper sends no length
 //! for an empty one. The engine reads no body either way. The ID is trimmed
 //! and escaped as moby's `trimID` and `url.URL` do. The output is read with the framing the caller
-//! passes, never guessed from the bytes as bollard's `attach_container` does: a TTY session or a
-//! log line starting with `\x01` defeats that guess.
+//! passes, as moby's client leaves it to its caller. bollard's `attach_container` takes it from the
+//! answer's content type, or asks for the container's TTY with one more call once it is attached.
 //!
 //! As for exec's start, a dial that fails is worded as moby's `doRequest` words it; moby's hijack
 //! has its own text there (`cannot connect to the Docker daemon. Is 'docker daemon' running on this

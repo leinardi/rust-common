@@ -34,7 +34,7 @@
 //! * `raw-get` (feature): a read answered as the engine's bytes, for a caller that decodes them
 //!   itself (bollard's models close every enum).
 //! * `raw-request` (feature): a `POST` or a `DELETE` sent as moby's client sends it, at the
-//!   client's version prefix (bollard's own mutations drop it).
+//!   client's version prefix (bollard's own send every flag, set or not).
 //! * `raw-spec` (feature): a service inspected and updated as raw JSON, so no field is lost.
 //! * `test_util` (feature `test-util`): a fake engine on a unix socket.
 //!
@@ -78,6 +78,8 @@ mod stream;
 pub mod test_util;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "tcp")]
+mod transport;
 
 pub use bollard;
 pub use config::{Config, ConnectError, Limits, connect, negotiate};
