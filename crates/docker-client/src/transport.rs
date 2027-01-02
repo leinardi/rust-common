@@ -209,7 +209,7 @@ fn client_config(certs: &std::path::Path) -> Result<rustls::ClientConfig, Bollar
 /// The cryptography provider, always named: a process default may be missing, or another crate's.
 #[cfg(feature = "tls")]
 pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 #[cfg(test)]

@@ -1968,6 +1968,22 @@ mod tls_tests {
         }
     }
 
+    /// The provider is named on both paths: no call reads the process's default, which nothing here
+    /// installs, or leaves one behind. Its first choice of key exchange is the post-quantum one.
+    #[tokio::test]
+    async fn no_call_depends_on_a_process_default_provider() {
+        let groups = crate::transport::provider().kx_groups;
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+
+        let port = engine(false).await;
+        let config = config(port, &certs());
+        let docker = connect(config.clone()).unwrap();
+        for answer in both_first_events(&config, &docker).await {
+            answer.unwrap();
+        }
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    }
+
     /// Both trust the same set, `ca.pem`'s, as it is at the time of the call.
     #[tokio::test]
     async fn both_kinds_of_call_refuse_an_engine_outside_ca_pem() {

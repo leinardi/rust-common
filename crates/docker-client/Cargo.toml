@@ -23,8 +23,8 @@ tcp = [
     "hyper-util/client-legacy",
     "hyper-util/http1",
 ]
-# `https://` daemons and DOCKER_TLS_VERIFY with DOCKER_CERT_PATH: rustls on ring, ca.pem
-# alone trusted, as bollard does it. bollard's own TLS features stay off: the crate gives bollard a
+# `https://` daemons and DOCKER_TLS_VERIFY with DOCKER_CERT_PATH: rustls on aws-lc-rs,
+# ca.pem alone trusted, as bollard does it. bollard's own TLS features stay off: the crate gives bollard a
 # transport on its own rustls settings (src/transport.rs).
 tls = [
     "tcp",
@@ -85,7 +85,7 @@ serde_urlencoded = "0.7.1"
 # TLS for bollard's calls (hyper-rustls) and the streaming ones (tokio-rustls), on one set of rustls
 # settings with the provider named (tls feature).
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 rustls-pki-types = { version = "1.15.1", optional = true }
 tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
 # TCP keepalive on the streaming calls' connection (tcp feature).

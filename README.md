@@ -131,8 +131,30 @@ It depends on `bollard` (pinned `=0.22.0`, only `pipe`; `tcp` adds `http`), `htt
 (`client`, `http1`), `hyper-util`, `http-body-util`, `bytes`, `serde_json`, `serde_urlencoded`,
 `futures-util`, `thiserror`, `tokio` (`rt`, `time`, `sync`, `macros`, `net`; `io-util` with
 `attach`, `exec`, `logs` and `test-util`) and `tokio-util`; `tcp` adds `socket2`, and `tls` adds
-`rustls` on ring, `tokio-rustls`, `hyper-rustls` and `rustls-pki-types`. `tls` does not turn on a
-TLS feature of bollard's, so `docker_client::bollard` has no `connect_with_ssl`.
+`rustls` on aws-lc-rs, `tokio-rustls`, `hyper-rustls` and `rustls-pki-types`. `tls` does not turn on
+a TLS feature of bollard's, so `docker_client::bollard` has no `connect_with_ssl`.
+
+#### The cryptography provider
+
+`docker-client`'s `tls` and `testenv-core`'s `bollard-ssl` turn on rustls's `aws_lc_rs` feature, and
+nothing in this workspace turns on `ring` (`deny.toml` bans it), which rustls deprecates for its lack
+of post-quantum key exchange. Features add up over a consumer's whole graph, so what else uses rustls
+there matters:
+
+- `docker-client` names its provider. It works with any other provider in the graph, and neither reads
+  nor installs the process's default.
+- Code that leaves the choice to rustls (`ClientConfig::builder()`, `ServerConfig::builder()`, and
+  bollard's `connect_with_ssl` and `connect_with_defaults` over TLS, which a suite reaches through
+  `bollard-ssl`) panics once both `aws_lc_rs` and `ring` are on and no default is installed. Turn the
+  other crates' `ring` features off, as `cargo tree -i ring -e features` shows them, or else call
+  `rustls::crypto::aws_lc_rs::default_provider().install_default()` first thing in `main`.
+- `Cargo.lock` may list `ring` even so, as an optional dependency of `rustls-webpki` that is never
+  built: `cargo tree -i ring --target all` tells.
+
+`aws-lc-sys` compiles C and assembly: a build needs a C compiler and `ar` for the target (`cc`, or zig
+through cargo-zigbuild), but on the usual targets neither CMake nor the network.
+`AWS_LC_SYS_CMAKE_BUILDER`, `AWS_LC_SYS_NO_ASM`, a sanitizer or a target without prebuilt bindings
+makes it ask for CMake.
 
 ### testenv-core
 
@@ -163,7 +185,8 @@ reading, keep label and setup step; bitgauge builds `sync` and the default modul
 awtrix-controller, swarm-rootless-docker and `repo-meta` the default features, for the tool gate and
 git isolation.
 `bollard` builds bollard 0.22.0 with `pipe` only and re-exports it as `testenv_core::bollard`,
-`dind` adds `http`, and `bollard-ssl` adds `ssl`, for a suite that speaks TLS to its nodes through
+`dind` adds `http`, and `bollard-ssl` adds `aws-lc-rs` (TLS with that
+[provider](#the-cryptography-provider)), for a suite that speaks TLS to its nodes through
 the re-export instead of a bollard dependency of its own.
 Give `host` and `dind` a host client that pins no API version (bollard's `*_defaults` constructors,
 `connect_with_host` or `docker_client::connect`): an explicit constructor sends the version it is

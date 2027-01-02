@@ -46,7 +46,7 @@
 //! - `dind` (implies `bollard`, with bollard's `http`): `dind`, a Docker Swarm of `DinD` nodes on
 //!   the host daemon for a suite's integration tests (`up`, `Cluster::down`, the keep-aware
 //!   sweep, `poll_until`).
-//! - `bollard-ssl` (implies `bollard`): bollard's `ssl`, for a suite that speaks TLS to its
+//! - `bollard-ssl` (implies `bollard`): bollard's TLS on aws-lc-rs, for a suite that speaks it to its
 //!   nodes through the re-exported `bollard`.
 
 #[cfg(feature = "async")]
